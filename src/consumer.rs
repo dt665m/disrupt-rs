@@ -9,6 +9,7 @@ use crate::{
     builder::Shared,
     cursor::Cursor,
     event_handler::{EventHandler, EventHandlerWithState},
+    parker::Sources,
     sequence::DependentSequence,
     wait_strategies::{WaitOutcome, WaitStrategy, Waiter, WakeupNotifier},
     Sequence,
@@ -65,6 +66,11 @@ fn min_cursor_sequence(cursors: &[Arc<Cursor>]) -> Sequence {
     min_sequence
 }
 
+fn cursor_sources(cursors: &[Arc<Cursor>]) -> Sources {
+    let sources = cursors.iter().map(|cursor| cursor.source());
+    sources.fold(Sources::empty(), Sources::union)
+}
+
 impl SingleConsumerBarrier {
     pub(crate) fn new(cursor: Arc<Cursor>) -> Self {
         Self { cursor }
@@ -75,6 +81,10 @@ impl Barrier for SingleConsumerBarrier {
     #[inline]
     fn get_after(&self, _lower_bound: Sequence) -> Sequence {
         self.cursor.relaxed_value()
+    }
+
+    fn sources(&self) -> Option<Sources> {
+        Some(self.cursor.source())
     }
 }
 
@@ -89,6 +99,10 @@ impl Barrier for MultiConsumerBarrier {
     #[inline]
     fn get_after(&self, _lower_bound: Sequence) -> Sequence {
         min_cursor_sequence(&self.cursors)
+    }
+
+    fn sources(&self) -> Option<Sources> {
+        Some(cursor_sources(&self.cursors))
     }
 }
 
@@ -113,6 +127,12 @@ impl Barrier for MultiConsumerDependentsBarrier {
             min_sequence = min_sequence.min(sequence);
         }
         min_sequence
+    }
+
+    fn sources(&self) -> Option<Sources> {
+        let cursors = cursor_sources(&self.cursors);
+        let gates = self.dependent_sequences.iter().map(|gate| gate.source());
+        Some(gates.fold(cursors, Sources::union))
     }
 }
 
@@ -147,7 +167,7 @@ fn run_processor_loop<E, B>(
         // Signal to producers or later consumers that we're done processing `sequence - 1`.
         consumer_cursor.store(sequence - 1);
         // Wake any blocking waiters that might be gated on this consumer's progress.
-        notifier.wake();
+        notifier.wake_from(consumer_cursor.source());
     }
 }
 

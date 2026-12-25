@@ -1,7 +1,7 @@
 use crossbeam_utils::CachePadded;
 use std::sync::atomic::{AtomicI64, Ordering};
 
-use crate::Sequence;
+use crate::{parker::Sources, Sequence};
 
 pub(crate) struct Cursor {
     counter: CachePadded<AtomicI64>,
@@ -30,6 +30,12 @@ impl Cursor {
     #[inline]
     pub(crate) fn relaxed_value(&self) -> Sequence {
         self.counter.load(Ordering::Relaxed)
+    }
+
+    /// Identifies this cursor to sleeping threads that depend on it.
+    #[inline]
+    pub(crate) fn source(&self) -> Sources {
+        Sources::of(self)
     }
 }
 

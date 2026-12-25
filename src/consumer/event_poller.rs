@@ -150,7 +150,7 @@ impl<E, B, N: WakeupNotifier> Drop for EventGuard<'_, E, B, N> {
         // (I.e. client code can skip reading any number events.)
         self.parent.cursor.store(self.available);
         // Wake any blocking waiters that might be gated on this consumer's progress.
-        self.parent.notifier.wake();
+        self.parent.notifier.wake_from(self.parent.cursor.source());
     }
 }
 

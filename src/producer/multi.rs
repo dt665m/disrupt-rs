@@ -2,6 +2,7 @@ use crate::{
     barrier::{Barrier, NONE},
     consumer::Consumer,
     cursor::Cursor,
+    parker::Sources,
     producer::ProducerBarrier,
     producer::{Producer, RingBufferFull},
     ringbuffer::RingBuffer,
@@ -253,7 +254,8 @@ where
         update(event);
         // Make publication available by publishing `sequence`.
         self.producer_barrier.publish(sequence);
-        self.notifier.wake();
+        self.notifier
+            .wake_from(self.producer_barrier.cursor.source());
         sequence
     }
 
@@ -273,7 +275,8 @@ where
         // Make publications available by publishing all the sequences in the interval [lower; upper].
         fence(Ordering::Release);
         self.producer_barrier.publish_range_relaxed(lower, n);
-        self.notifier.wake();
+        self.notifier
+            .wake_from(self.producer_barrier.cursor.source());
         self.claimed_sequence
     }
 }
@@ -443,6 +446,11 @@ impl Barrier for MultiProducerBarrier {
                 availability_flag ^= 1;
             }
         }
+    }
+
+    fn sources(&self) -> Option<Sources> {
+        // Publishing changes `available`, not the cursor. The cursor is just the name both sides use.
+        Some(self.cursor.source())
     }
 }
 

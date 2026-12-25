@@ -6,14 +6,17 @@
 
 use std::{
     hint,
-    sync::atomic::{fence, AtomicBool, AtomicI64, Ordering},
+    sync::atomic::{fence, AtomicI64, Ordering},
     sync::Arc,
     thread,
 };
 
-use crate::{barrier::Barrier, Sequence};
+use crate::{
+    barrier::Barrier,
+    parker::{Parker, Sources},
+    Sequence,
+};
 use crossbeam_utils::CachePadded;
-use parking_lot::{Condvar, Mutex};
 
 macro_rules! return_if_available_or_shutdown {
     ($requested:expr, $barrier:expr, $shutdown:expr) => {{
@@ -50,6 +53,15 @@ pub enum WaitOutcome {
 pub trait WakeupNotifier: Send + Sync {
     /// Hint waiters that new data may be available.
     fn wake(&self);
+
+    /// Like [`WakeupNotifier::wake`], when only `source` has advanced. Used by this crate to skip
+    /// waiters that do not depend on it.
+    #[doc(hidden)]
+    #[inline]
+    fn wake_from(&self, source: Sources) {
+        let _ = source;
+        self.wake();
+    }
 }
 
 /// No-op wakeup notifier for spin/yield strategies.
@@ -215,21 +227,23 @@ impl Waiter for YieldingWaiter {
     }
 }
 
-/// Blocking wait strategy using a single `Condvar` shared among all waiters.
+/// Blocking wait strategy: spin for `spin_tries`, then put the thread to sleep.
 ///
-/// This is similar to the Java Disruptor's `BlockingWaitStrategy`: waiters block on a condition
-/// variable and are woken by producers and (in this crate) by consumers when they advance.
+/// All waiters of a disruptor share one queue of sleeping threads. Producers, consumers and gates
+/// wake them when they advance, but only those waiters that can make progress (or must shut down).
+/// Waking is cheap when nobody sleeps on the sequence that advanced: no lock is taken.
 ///
-/// Note: on its own, a `Condvar` does not provide a predicate; we use an epoch counter protected
-/// by the same mutex to avoid missed wakeups.
+/// If you advance a custom sequence yourself, call [`WakeupNotifier::wake`] after storing it.
+///
+/// [`LiteBlockingWaitStrategy`] behaves the same.
 #[derive(Clone, Default)]
 pub struct BlockingWaitStrategy {
-    inner: Arc<BlockingInner>,
+    pub(crate) parker: Arc<Parker>,
     spin_tries: u32,
 }
 
 impl BlockingWaitStrategy {
-    /// Configure a short busy-spin window before blocking on the condvar.
+    /// Configure a short busy-spin window before going to sleep.
     ///
     /// This can reduce lock/park/unpark overhead under sustained high load, while still allowing
     /// threads to sleep when the system is mostly idle.
@@ -239,29 +253,27 @@ impl BlockingWaitStrategy {
     }
 }
 
-#[derive(Default)]
-struct BlockingInner {
-    mutex: Mutex<u64>,
-    condvar: Condvar,
-}
-
 /// Per-consumer waiter for [`BlockingWaitStrategy`].
 pub struct BlockingWaiter {
-    inner: Arc<BlockingInner>,
+    parker: Arc<Parker>,
     spin_tries: u32,
 }
 
 #[derive(Clone)]
 /// Producer/consumer wake handle for [`BlockingWaitStrategy`].
 pub struct BlockingNotifier {
-    inner: Arc<BlockingInner>,
+    parker: Arc<Parker>,
 }
 
 impl WakeupNotifier for BlockingNotifier {
+    #[inline]
     fn wake(&self) {
-        let mut epoch = self.inner.mutex.lock();
-        *epoch = epoch.wrapping_add(1);
-        self.inner.condvar.notify_all();
+        self.parker.wake();
+    }
+
+    #[inline]
+    fn wake_from(&self, source: Sources) {
+        self.parker.wake_from(source);
     }
 }
 
@@ -271,14 +283,14 @@ impl WaitStrategy for BlockingWaitStrategy {
 
     fn new_waiter(&self) -> Self::Waiter {
         BlockingWaiter {
-            inner: Arc::clone(&self.inner),
+            parker: Arc::clone(&self.parker),
             spin_tries: self.spin_tries,
         }
     }
 
     fn notifier(&self) -> Self::Notifier {
         BlockingNotifier {
-            inner: Arc::clone(&self.inner),
+            parker: Arc::clone(&self.parker),
         }
     }
 }
@@ -290,38 +302,23 @@ impl Waiter for BlockingWaiter {
         barrier: &impl Barrier,
         shutdown: &CachePadded<AtomicI64>,
     ) -> WaitOutcome {
-        loop {
-            return_if_available_or_shutdown!(requested, barrier, shutdown);
-
-            for _ in 0..self.spin_tries {
-                return_if_available_or_shutdown!(requested, barrier, shutdown);
-
-                hint::spin_loop();
-            }
-
-            let mut epoch_guard = self.inner.mutex.lock();
-            let epoch = *epoch_guard;
-            while *epoch_guard == epoch {
-                return_if_available_or_shutdown!(requested, barrier, shutdown);
-
-                self.inner.condvar.wait(&mut epoch_guard);
-            }
-        }
+        wait_blocking(&self.parker, self.spin_tries, requested, barrier, shutdown)
     }
 }
 
 /// "Lite" blocking wait strategy.
 ///
-/// Compared to [`BlockingWaitStrategy`], this tracks the number of currently parked waiters and
-/// avoids taking the mutex in `wake()` when there are no waiters.
+/// This used to differ from [`BlockingWaitStrategy`] by not taking a lock in `wake()` when nobody
+/// sleeps. Both strategies do that now and are the same internally. This one is kept for
+/// compatibility.
 #[derive(Clone, Default)]
 pub struct LiteBlockingWaitStrategy {
-    inner: Arc<LiteBlockingInner>,
+    pub(crate) parker: Arc<Parker>,
     spin_tries: u32,
 }
 
 impl LiteBlockingWaitStrategy {
-    /// Configure a short busy-spin window before blocking on the condvar.
+    /// Configure a short busy-spin window before going to sleep.
     ///
     /// This can reduce lock/park/unpark overhead under sustained high load, while still allowing
     /// threads to sleep when the system is mostly idle.
@@ -331,37 +328,27 @@ impl LiteBlockingWaitStrategy {
     }
 }
 
-#[derive(Default)]
-struct LiteBlockingInner {
-    mutex: Mutex<u64>,
-    condvar: Condvar,
-    signal_needed: AtomicBool,
-}
-
 /// Per-consumer waiter for [`LiteBlockingWaitStrategy`].
 pub struct LiteBlockingWaiter {
-    inner: Arc<LiteBlockingInner>,
+    parker: Arc<Parker>,
     spin_tries: u32,
 }
 
 #[derive(Clone)]
 /// Producer/consumer wake handle for [`LiteBlockingWaitStrategy`].
 pub struct LiteBlockingNotifier {
-    inner: Arc<LiteBlockingInner>,
+    parker: Arc<Parker>,
 }
 
 impl WakeupNotifier for LiteBlockingNotifier {
+    #[inline]
     fn wake(&self) {
-        // Fast-path: no waiter has indicated it may block since the last signal.
-        //
-        // This is intentionally *not* keyed off `waiters == 0` as that can miss a signal when a
-        // waiter is about to park (the classic "check-then-sleep" race).
-        if !self.inner.signal_needed.swap(false, Ordering::AcqRel) {
-            return;
-        }
-        let mut epoch = self.inner.mutex.lock();
-        *epoch = epoch.wrapping_add(1);
-        self.inner.condvar.notify_all();
+        self.parker.wake();
+    }
+
+    #[inline]
+    fn wake_from(&self, source: Sources) {
+        self.parker.wake_from(source);
     }
 }
 
@@ -371,14 +358,14 @@ impl WaitStrategy for LiteBlockingWaitStrategy {
 
     fn new_waiter(&self) -> Self::Waiter {
         LiteBlockingWaiter {
-            inner: Arc::clone(&self.inner),
+            parker: Arc::clone(&self.parker),
             spin_tries: self.spin_tries,
         }
     }
 
     fn notifier(&self) -> Self::Notifier {
         LiteBlockingNotifier {
-            inner: Arc::clone(&self.inner),
+            parker: Arc::clone(&self.parker),
         }
     }
 }
@@ -390,25 +377,35 @@ impl Waiter for LiteBlockingWaiter {
         barrier: &impl Barrier,
         shutdown: &CachePadded<AtomicI64>,
     ) -> WaitOutcome {
-        loop {
+        wait_blocking(&self.parker, self.spin_tries, requested, barrier, shutdown)
+    }
+}
+
+/// Shared by [`BlockingWaiter`] and [`LiteBlockingWaiter`].
+fn wait_blocking(
+    parker: &Parker,
+    spin_tries: u32,
+    requested: Sequence,
+    barrier: &impl Barrier,
+    shutdown: &CachePadded<AtomicI64>,
+) -> WaitOutcome {
+    let ready = || {
+        barrier.get_after(requested) >= requested || shutdown.load(Ordering::Relaxed) == requested
+    };
+    loop {
+        return_if_available_or_shutdown!(requested, barrier, shutdown);
+
+        for _ in 0..spin_tries {
             return_if_available_or_shutdown!(requested, barrier, shutdown);
 
-            for _ in 0..self.spin_tries {
-                return_if_available_or_shutdown!(requested, barrier, shutdown);
+            hint::spin_loop();
+        }
 
-                hint::spin_loop();
-            }
-
-            let mut epoch_guard = self.inner.mutex.lock();
-            let epoch = *epoch_guard;
-            while *epoch_guard == epoch {
-                // Indicate to producers/advancing consumers that a signal might be needed.
-                self.inner.signal_needed.store(true, Ordering::Release);
-
-                return_if_available_or_shutdown!(requested, barrier, shutdown);
-
-                self.inner.condvar.wait(&mut epoch_guard);
-            }
+        match barrier.sources() {
+            // SAFETY: Only barriers of this crate have sources. They just load atomics, so `ready`
+            // does not call into `parking_lot`.
+            Some(sources) => unsafe { parker.sleep_until(sources, ready) },
+            None => parker.sleep_until_scan(ready),
         }
     }
 }
@@ -586,11 +583,11 @@ mod tests {
     fn lite_blocking_wait_strategy_skips_wake_when_no_waiters() {
         let strategy = LiteBlockingWaitStrategy::default();
         let notifier = strategy.notifier();
-        assert!(!strategy.inner.signal_needed.load(Ordering::Relaxed));
+        assert!(!strategy.parker.is_armed());
 
         // Should be a cheap no-op: nobody is waiting.
         notifier.wake();
-        assert!(!strategy.inner.signal_needed.load(Ordering::Relaxed));
+        assert!(!strategy.parker.is_armed());
     }
 
     #[test]
@@ -623,10 +620,10 @@ mod tests {
         let mut waiter = strategy.new_waiter();
 
         // The barrier becomes available during the spin window, so the waiter should never take
-        // the condvar path (and therefore never set `signal_needed`).
+        // the sleep path (and therefore never arm the parker).
         let outcome = waiter.wait_for(1, &barrier, &shutdown);
         assert!(matches!(outcome, WaitOutcome::Available { upper: 1 }));
-        assert!(!strategy.inner.signal_needed.load(Ordering::Relaxed));
+        assert!(!strategy.parker.is_armed());
     }
 
     #[test]
@@ -653,5 +650,161 @@ mod tests {
 
         let outcome = rx.recv_timeout(Duration::from_secs(1)).unwrap();
         assert!(matches!(outcome, WaitOutcome::Available { upper: 1 }));
+    }
+
+    /// Counts how often waiting threads evaluate their own barrier.
+    #[derive(Clone)]
+    struct Counting<W> {
+        strategy: W,
+        waits: Arc<AtomicUsize>,
+        checks: Arc<AtomicUsize>,
+    }
+
+    struct CountingBarrier<'a, B> {
+        barrier: &'a B,
+        waiting_thread: thread::ThreadId,
+        checks: &'a AtomicUsize,
+    }
+
+    impl<B: Barrier> Barrier for CountingBarrier<'_, B> {
+        fn get_after(&self, prev: Sequence) -> Sequence {
+            if thread::current().id() == self.waiting_thread {
+                self.checks.fetch_add(1, Ordering::Relaxed);
+            }
+            self.barrier.get_after(prev)
+        }
+
+        fn sources(&self) -> Option<Sources> {
+            self.barrier.sources()
+        }
+    }
+
+    impl<W: WaitStrategy> WaitStrategy for Counting<W> {
+        type Waiter = Counting<W::Waiter>;
+        type Notifier = W::Notifier;
+
+        fn new_waiter(&self) -> Self::Waiter {
+            Counting {
+                strategy: self.strategy.new_waiter(),
+                waits: self.waits.clone(),
+                checks: self.checks.clone(),
+            }
+        }
+
+        fn notifier(&self) -> Self::Notifier {
+            self.strategy.notifier()
+        }
+    }
+
+    impl<W: Waiter> Waiter for Counting<W> {
+        fn wait_for(
+            &mut self,
+            requested: Sequence,
+            barrier: &impl Barrier,
+            shutdown: &CachePadded<AtomicI64>,
+        ) -> WaitOutcome {
+            self.waits.fetch_add(1, Ordering::Relaxed);
+            let barrier = CountingBarrier {
+                barrier,
+                waiting_thread: thread::current().id(),
+                checks: &self.checks,
+            };
+            self.strategy.wait_for(requested, &barrier, shutdown)
+        }
+    }
+
+    /// A wait costs its thread at most three looks at the barrier: before sleeping, while joining
+    /// the queue and after waking up. Each futile wakeup would add at least one.
+    fn assert_no_futile_wakeups<W: WaitStrategy>(strategy: W, consumers: usize, stages: usize) {
+        let strategy = Counting {
+            strategy,
+            waits: Default::default(),
+            checks: Default::default(),
+        };
+        let handled = Arc::new(AtomicUsize::new(0));
+        let handler = || {
+            let handled = handled.clone();
+            move |_: &(), _: Sequence, _: bool| {
+                handled.fetch_add(1, Ordering::Relaxed);
+            }
+        };
+        let events = 20;
+
+        // One stage of two consumers, then stages of `consumers` each.
+        let mut builder = crate::build_single_producer(64, || (), strategy.clone())
+            .handle_events_with(handler())
+            .handle_events_with(handler())
+            .and_then()
+            .handle_events_with(handler())
+            .handle_events_with(handler());
+        for stage in 0..stages {
+            if stage > 0 {
+                builder = builder
+                    .and_then()
+                    .handle_events_with(handler())
+                    .handle_events_with(handler());
+            }
+            for _ in 2..consumers {
+                builder = builder.handle_events_with(handler());
+            }
+        }
+        let mut producer = builder.build();
+        for _ in 0..events {
+            thread::sleep(Duration::from_millis(2)); // Let the consumers fall asleep.
+            crate::Producer::publish(&mut producer, |_| {});
+        }
+        drop(producer);
+
+        assert_eq!(
+            handled.load(Ordering::Relaxed),
+            events * (2 + consumers * stages)
+        );
+        let waits = strategy.waits.load(Ordering::Relaxed);
+        let checks = strategy.checks.load(Ordering::Relaxed);
+        assert!(
+            checks <= 3 * waits,
+            "{checks} checks in {waits} waits: futile wakeups"
+        );
+    }
+
+    #[cfg_attr(miri, ignore)] // too many threads
+    #[test]
+    fn no_futile_wakeups_with_many_parallel_consumers() {
+        assert_no_futile_wakeups(BlockingWaitStrategy::default(), 32, 1);
+        assert_no_futile_wakeups(LiteBlockingWaitStrategy::default(), 32, 1);
+    }
+
+    #[cfg_attr(miri, ignore)] // too many threads
+    #[test]
+    fn no_futile_wakeups_with_many_stages() {
+        assert_no_futile_wakeups(BlockingWaitStrategy::default(), 2, 8);
+        assert_no_futile_wakeups(LiteBlockingWaitStrategy::default(), 2, 8);
+    }
+
+    #[test]
+    fn producer_does_not_scan_for_sleepers_of_later_stages() {
+        // Two sequences share a filter bit in 1 of 63 cases, so allow for some bad luck. Keep all
+        // disruptors alive: a freed address could be reused and bring the same bad luck again.
+        let mut disruptors = vec![];
+        let scans = (0..10).map(|_| {
+            let strategy = BlockingWaitStrategy::default();
+            let builder = crate::build_single_producer(64, || (), strategy.clone());
+            // The first stage makes no progress, so the second one keeps sleeping.
+            let (mut poller, builder) = builder.event_poller();
+            let builder = builder.and_then().handle_events_with(|_: &(), _, _| {});
+            let mut producer = builder.build();
+            while !strategy.parker.is_armed() {
+                thread::yield_now();
+            }
+            for _ in 0..50 {
+                crate::Producer::publish(&mut producer, |_| {});
+            }
+            let scans = strategy.parker.scans.load(Ordering::SeqCst);
+
+            drop(poller.poll().unwrap()); // Release the second stage.
+            disruptors.push(producer);
+            scans
+        });
+        assert!(scans.min() == Some(0));
     }
 }
