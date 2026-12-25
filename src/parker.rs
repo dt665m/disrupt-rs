@@ -14,16 +14,29 @@
 //!
 //! Without the fences both sides may read the old value (store-load reordering) and the sleeper
 //! would miss the wakeup.
+//!
+//! # Waking many threads
+//!
+//! Unparking a thread is a system call. To keep it cheap to publish to many sleepers, a scan
+//! unparks at most [`MAX_UNPARKED`] ready threads. If more are ready, the woken threads scan before
+//! they do anything else. So whenever a sleeper is ready, some running thread is about to scan.
 
 use crossbeam_utils::CachePadded;
 use parking_lot_core::{
-    park, unpark_filter, FilterOp, ParkToken, UnparkResult, DEFAULT_UNPARK_TOKEN,
+    park, unpark_filter, FilterOp, ParkResult, ParkToken, UnparkResult, UnparkToken,
+    DEFAULT_UNPARK_TOKEN,
 };
 use std::{
     cell::Cell,
     mem, process, ptr,
     sync::atomic::{fence, AtomicU64, Ordering},
 };
+
+/// Ready threads unparked per scan. More than one, so that the wakeups spread like a tree.
+const MAX_UNPARKED: usize = 2;
+
+/// Tells a woken thread to scan because more sleepers are ready.
+const KEEP_WAKING: UnparkToken = UnparkToken(1);
 
 /// A set of sequences (cursors, gates), stored as a 64 bit filter: distinct sequences can share a
 /// bit, which costs an unneeded scan but never loses a wakeup.
@@ -98,7 +111,10 @@ pub(crate) struct Parker {
     pub(crate) scans: AtomicU64,
     /// Number of times a sleeping thread was woken.
     #[cfg(test)]
-    pub(crate) unparked: AtomicU64,
+    unparked: AtomicU64,
+    /// Highest number of threads woken by one scan, without those from `sleep_until_scan`.
+    #[cfg(test)]
+    max_unparked: AtomicU64,
 }
 
 impl Parker {
@@ -126,10 +142,13 @@ impl Parker {
         }
     }
 
-    /// Unparks every sleeper whose condition holds and recomputes `armed` from the others.
+    /// Makes sure that every sleeper whose condition holds gets unparked, by us or by the threads we
+    /// unpark.
     #[cold]
     fn scan(&self) {
         let remaining = Cell::new(Sources::empty());
+        let unparked = Cell::new(0);
+        let more_ready = Cell::new(false);
         let filter = |token: ParkToken| {
             // SAFETY: Only `sleep_until` and `sleep_until_scan` park on our key, with the exposed
             // address of a `Sleeper` on the stack of the parked thread as token. That thread is
@@ -139,22 +158,42 @@ impl Parker {
             // alive during this call. Both threads only use shared references, and `ready` is
             // `Sync`.
             let sleeper = unsafe { &*ptr::with_exposed_provenance::<Sleeper<'_>>(token.0) };
-            if sleeper.ready.is_none_or(abort_on_unwind) {
-                FilterOp::Unpark
-            } else {
+            let Some(ready) = sleeper.ready else {
+                // Not counted: it may go back to sleep at once, and waking such threads again and
+                // again would never end. `KEEP_WAKING` must imply that somebody makes progress.
+                return FilterOp::Unpark;
+            };
+            if !abort_on_unwind(ready) {
                 remaining.set(remaining.get().union(sleeper.sources));
-                FilterOp::Skip
+                return FilterOp::Skip;
             }
+            if unparked.get() == MAX_UNPARKED {
+                more_ready.set(true);
+                return FilterOp::Stop;
+            }
+            unparked.set(unparked.get() + 1);
+            FilterOp::Unpark
         };
         let before_unlock = |_: UnparkResult| {
-            self.armed.store(remaining.get().0, Ordering::Relaxed);
             let scans = self.scans.load(Ordering::Relaxed);
             self.scans.store(scans.wrapping_add(1), Ordering::Relaxed);
+            if more_ready.get() {
+                // We have not seen all sleepers, so leave `armed` as it is.
+                return KEEP_WAKING;
+            }
+            self.armed.store(remaining.get().0, Ordering::Relaxed);
             DEFAULT_UNPARK_TOKEN
         };
         // SAFETY: The key is ours (see `key`). Neither callback unwinds, and neither calls into
         // `parking_lot`: `ready` does not by the contract of `sleep_until`.
-        unsafe { unpark_filter(self.key(), filter, before_unlock) };
+        let _result = unsafe { unpark_filter(self.key(), filter, before_unlock) };
+        #[cfg(test)]
+        {
+            let all = _result.unparked_threads as u64;
+            self.unparked.fetch_add(all, Ordering::Relaxed);
+            let counted = unparked.get() as u64;
+            self.max_unparked.fetch_max(counted, Ordering::Relaxed);
+        }
     }
 
     /// Sleep until `ready` holds. It must depend only on `sources` and on state whose writers call
@@ -234,10 +273,9 @@ impl Parker {
         // SAFETY: The key is ours (see `key`), `must_sleep` is covered by our contract, the other
         // callbacks do nothing (`timed_out` is never called without a timeout). `sleeper` is
         // borrowed until `park` returns, which is what `scan` relies on.
-        let _result = unsafe { park(self.key(), must_sleep, || {}, |_, _| {}, token, None) };
-        #[cfg(test)]
-        if _result.is_unparked() {
-            self.unparked.fetch_add(1, Ordering::Relaxed);
+        let result = unsafe { park(self.key(), must_sleep, || {}, |_, _| {}, token, None) };
+        if result == ParkResult::Unparked(KEEP_WAKING) {
+            self.scan();
         }
     }
 
@@ -318,6 +356,69 @@ mod tests {
         assert_eq!(parker.scans.load(Ordering::SeqCst), 3);
         sleepers.into_iter().for_each(|s| s.join().unwrap());
         assert_eq!(parker.unparked.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn one_scan_wakes_few_threads_and_they_wake_the_rest() {
+        let shared = Arc::new((Parker::default(), AtomicU64::new(0)));
+        let sleepers = if cfg!(miri) { 5 } else { 16 };
+        let (tx, rx) = mpsc::channel();
+        for i in 0..sleepers {
+            let (shared, tx) = (shared.clone(), tx.clone());
+            thread::spawn(move || {
+                let (parker, value) = &*shared;
+                let ready = || value.load(Ordering::Relaxed) == 1;
+                if i % 4 == 3 {
+                    while !ready() {
+                        parker.sleep_until_scan(ready);
+                    }
+                } else {
+                    // SAFETY: The condition is a plain load.
+                    unsafe { parker.sleep_until(Sources::of(value), ready) };
+                    assert!(ready());
+                }
+                tx.send(()).unwrap();
+            });
+        }
+        let (parker, value) = &*shared;
+        wait_until("sleepers are queued", || queued(parker) == sleepers);
+        value.store(1, Ordering::Relaxed);
+        parker.wake_from(Sources::of(value));
+        for _ in 0..sleepers {
+            rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        }
+        assert_eq!(parker.unparked.load(Ordering::SeqCst), sleepers as u64);
+        assert_eq!(
+            parker.max_unparked.load(Ordering::SeqCst),
+            MAX_UNPARKED as u64
+        );
+        assert!(!parker.is_armed());
+    }
+
+    #[test]
+    fn sleepers_with_unknown_conditions_do_not_wake_each_other_for_ever() {
+        let shared = Arc::new((Parker::default(), AtomicBool::new(false)));
+        let threads: Vec<_> = (0..6)
+            .map(|_| {
+                let shared = shared.clone();
+                thread::spawn(move || {
+                    while !shared.1.load(Ordering::Relaxed) {
+                        shared
+                            .0
+                            .sleep_until_scan(|| shared.1.load(Ordering::Relaxed));
+                    }
+                })
+            })
+            .collect();
+        let (parker, stop) = &*shared;
+        wait_until("sleepers are queued", || queued(parker) == 6);
+        parker.wake();
+        wait_until("sleepers are back", || queued(parker) == 6);
+        assert_eq!(parker.scans.load(Ordering::SeqCst), 1);
+        assert_eq!(parker.unparked.load(Ordering::SeqCst), 6);
+        stop.store(true, Ordering::Relaxed);
+        parker.wake();
+        threads.into_iter().for_each(|t| t.join().unwrap());
     }
 
     #[test]
