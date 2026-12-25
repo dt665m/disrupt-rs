@@ -11,6 +11,7 @@ use crate::{
     producer::{multi::MultiProducerBarrier, single::SingleProducerBarrier},
     ringbuffer::RingBuffer,
     wait_strategies::WaitStrategy,
+    Sequence,
 };
 use core_affinity::CoreId;
 use crossbeam_utils::CachePadded;
@@ -126,7 +127,7 @@ where
     )
 }
 
-/// The processor's thread name and CPU affinity can be set via the builders that implement this trait.
+/// The processor's thread name, CPU affinity and maximum batch size can be set via the builders that implement this trait.
 ///
 /// # Examples
 ///
@@ -171,6 +172,65 @@ where
     /// Set a name for the processor thread for the next added event handler.
     fn thread_name(mut self, name: &'static str) -> Self {
         self.shared().thread_named(name);
+        self
+    }
+
+    /// Limit how many events the next added event handler gets per batch. Default: no limit.
+    ///
+    /// Without a limit, a handler that has fallen behind handles its whole backlog as one batch, and
+    /// later stages, or a producer waiting on a full ring buffer, see no progress until it's done.
+    /// With a limit, the backlog is split into batches of at most `max` events. The last event of
+    /// each has `end_of_batch` set to `true`, and only after that event has been handled is the
+    /// batch released. So a handler that flushes on `end_of_batch` still never exposes unflushed
+    /// events to later stages.
+    ///
+    /// # When to use it
+    ///
+    /// It helps when handlers are slow (roughly 100 ns per event or more) and there are several
+    /// stages or the ring buffer runs full: stages work on a backlog at the same time instead of
+    /// one after the other. Start with 64 and measure. Set it on every slow stage that something
+    /// waits for; on the last stage it only helps producers waiting on a full ring buffer.
+    ///
+    /// It doesn't help, and can hurt, when:
+    /// - The handler does expensive work on `end_of_batch`, e.g. flushes to disk. It will do so up to
+    ///   once per `max` events instead of once per backlog. Later stages also start on smaller
+    ///   batches, so they may flush more often too.
+    /// - Handlers are almost free and the wait strategy blocks, e.g.
+    ///   [`BlockingWaitStrategy`](crate::BlockingWaitStrategy). Each batch then takes a shared lock
+    ///   and wakes the waiting threads, which can make a saturated Disruptor several times slower.
+    ///   Use no limit, or a large one (256 or more).
+    ///
+    /// # Event pollers
+    ///
+    /// As with the other settings, an [`EventPoller`] neither uses nor resets the limit: if set
+    /// before `event_poller()`, it applies to the next event handler added after the poller. Use
+    /// [`EventPoller::poll_take`] to limit a poller.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `max` is 0. A `max` larger than the ring buffer is the same as no limit.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    ///# use disrupt_rs::*;
+    ///#
+    /// struct Event {
+    ///     price: f64
+    /// }
+    /// let factory = || { Event { price: 0.0 }};
+    ///# let slow_processor = |e: &Event, _, _| {};
+    ///# let journal = |e: &Event, _, _| {};
+    /// let mut producer = build_single_producer(1024, factory, BusySpin)
+    ///    // Let `journal` start after at most 64 events.
+    ///    .max_batch_size(64).handle_events_with(slow_processor)
+    ///    .and_then()
+    ///        // No limit: flushes once for everything that is available.
+    ///        .handle_events_with(journal)
+    ///    .build();
+    /// ```
+    fn max_batch_size(mut self, max: usize) -> Self {
+        self.shared().max_batch_size(max);
         self
     }
 }
@@ -280,6 +340,12 @@ where
     fn thread_named(&mut self, name: &'static str) {
         self.thread_context.name = Some(name.to_owned());
     }
+
+    fn max_batch_size(&mut self, max: usize) {
+        assert!(max > 0, "max_batch_size must be at least 1.");
+        // A limit that doesn't fit in a `Sequence` can never be reached.
+        self.thread_context.max_batch_size = Some(Sequence::try_from(max).unwrap_or(Sequence::MAX));
+    }
 }
 
 #[derive(Default)]
@@ -287,6 +353,7 @@ pub(crate) struct ThreadContext {
     affinity: Option<CoreId>,
     name: Option<String>,
     id: usize,
+    max_batch_size: Option<Sequence>,
 }
 
 impl ThreadContext {
@@ -302,5 +369,9 @@ impl ThreadContext {
 
     pub(crate) fn affinity(&mut self) -> Option<CoreId> {
         self.affinity.take()
+    }
+
+    pub(crate) fn max_batch_size(&mut self) -> Sequence {
+        self.max_batch_size.take().unwrap_or(Sequence::MAX)
     }
 }
