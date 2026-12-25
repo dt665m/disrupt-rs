@@ -11,14 +11,14 @@ use crate::{
 };
 use crossbeam_utils::CachePadded;
 use std::{
-    hint, process,
+    process,
     sync::{
         atomic::{fence, AtomicI64, AtomicU64, Ordering},
         Arc, Mutex,
     },
 };
 
-use super::{MissingFreeSlots, MutBatchIter};
+use super::{FreeSlots, MissingFreeSlots, MutBatchIter};
 
 type AvailableWord = CachePadded<AtomicU64>;
 
@@ -47,6 +47,7 @@ where
     producer_barrier: Arc<MultiProducerBarrier>,
     consumer_barrier: Arc<C>,
     notifier: W::Notifier,
+    wait_strategy: W,
     /// Next sequence number for this MultiProducer to publish.
     claimed_sequence: Sequence,
     /// Highest sequence available for publication because the Consumers are "enough" behind
@@ -74,8 +75,10 @@ where
     where
         F: FnOnce(&mut E),
     {
+        let mut first_wait = true;
         while self.next_sequences(1).is_err() {
-            hint::spin_loop();
+            self.wait_for_free_slots(1, first_wait);
+            first_wait = false;
         }
         self.apply_update(update);
     }
@@ -99,8 +102,10 @@ where
             n <= self.ring_buffer.capacity() as usize,
             "batch_publish(n) requires n <= ring buffer capacity"
         );
+        let mut first_wait = true;
         while self.next_sequences(n).is_err() {
-            hint::spin_loop();
+            self.wait_for_free_slots(n, first_wait);
+            first_wait = false;
         }
         self.apply_updates(n, update);
     }
@@ -130,6 +135,7 @@ where
         let consumer_barrier = Arc::clone(&self.consumer_barrier);
         let ring_buffer = Arc::clone(&self.ring_buffer);
         let notifier = self.notifier.clone();
+        let wait_strategy = self.wait_strategy.clone();
 
         MultiProducer {
             shutdown_at_sequence,
@@ -138,6 +144,7 @@ where
             producer_barrier,
             consumer_barrier,
             notifier,
+            wait_strategy,
             claimed_sequence: NONE,
             sequence_clear_of_consumers: 0,
         }
@@ -178,6 +185,7 @@ where
         consumers: Vec<Consumer>,
         consumer_barrier: C,
         notifier: W::Notifier,
+        wait_strategy: W,
     ) -> Self {
         let shared_producer = Arc::new(SharedProducer {
             consumers: Mutex::new(consumers),
@@ -193,6 +201,7 @@ where
             producer_barrier,
             consumer_barrier,
             notifier,
+            wait_strategy,
             claimed_sequence: NONE,
             sequence_clear_of_consumers,
         }
@@ -238,6 +247,25 @@ where
         }
 
         Ok(n_next)
+    }
+
+    /// Wait for `n` free slots. May return early, and another producer may claim the slots first.
+    ///
+    /// Passes on only copies and pointers to the heap. If a pointer to `self` escaped, the compiler
+    /// could not keep the sequences in registers when publishing in a loop.
+    #[inline]
+    fn wait_for_free_slots(&self, n: usize, first_wait: bool) {
+        let producer_barrier = &*self.producer_barrier;
+        let free_slots = FreeSlots {
+            consumer_barrier: &*self.consumer_barrier,
+            capacity: self.ring_buffer.capacity(),
+            // Other producers advance it while we wait. That only takes slots away, so they need
+            // not wake us. A stale value is too low: we may see too many free slots and stop
+            // waiting early, but never too few.
+            last_claimed: move || producer_barrier.current(),
+        };
+        self.wait_strategy
+            .wait_for_free_slots(n as i64, free_slots, first_wait);
     }
 
     /// Precondition: `sequence` is available for publication.

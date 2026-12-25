@@ -10,10 +10,7 @@ use crate::{
     Sequence,
 };
 use crossbeam_utils::CachePadded;
-use std::{
-    hint,
-    sync::atomic::{fence, Ordering},
-};
+use std::sync::atomic::{fence, Ordering};
 
 /// Producer for publishing to the Disruptor from a single thread.
 ///
@@ -28,8 +25,9 @@ where
     ring_buffer: Arc<RingBuffer<E>>,
     producer_barrier: Arc<SingleProducerBarrier>,
     consumers: Vec<Consumer>,
-    consumer_barrier: C,
+    consumer_barrier: Box<C>,
     notifier: W::Notifier,
+    wait_strategy: W,
     /// Next sequence to be published.
     sequence: Sequence,
     /// Highest sequence available for publication because the Consumers are "enough" behind
@@ -57,8 +55,10 @@ where
     where
         F: FnOnce(&mut E),
     {
+        let mut first_wait = true;
         while self.next_sequences(1).is_err() {
-            hint::spin_loop();
+            self.wait_for_free_slots(1, first_wait);
+            first_wait = false;
         }
         self.apply_update(update);
     }
@@ -82,8 +82,10 @@ where
             n <= self.ring_buffer.capacity() as usize,
             "batch_publish(n) requires n <= ring buffer capacity"
         );
+        let mut first_wait = true;
         while self.next_sequences(n).is_err() {
-            hint::spin_loop();
+            self.wait_for_free_slots(n, first_wait);
+            first_wait = false;
         }
         self.apply_updates(n, update);
     }
@@ -101,6 +103,7 @@ where
         consumers: Vec<Consumer>,
         consumer_barrier: C,
         notifier: W::Notifier,
+        wait_strategy: W,
     ) -> Self {
         let sequence_clear_of_consumers = ring_buffer.capacity() - 1;
         Self {
@@ -108,8 +111,9 @@ where
             ring_buffer,
             producer_barrier,
             consumers,
-            consumer_barrier,
+            consumer_barrier: Box::new(consumer_barrier),
             notifier,
+            wait_strategy,
             sequence: 0,
             sequence_clear_of_consumers,
         }
@@ -140,6 +144,22 @@ where
         }
 
         Ok(n_next)
+    }
+
+    /// Wait for `n` free slots. May return early.
+    ///
+    /// Passes on only copies and pointers to the heap. If a pointer to `self` escaped, the compiler
+    /// could not keep the sequences in registers when publishing in a loop.
+    #[inline]
+    fn wait_for_free_slots(&self, n: usize, first_wait: bool) {
+        let last_published = self.sequence - 1;
+        let free_slots = FreeSlots {
+            consumer_barrier: &*self.consumer_barrier,
+            capacity: self.ring_buffer.capacity(),
+            last_claimed: move || last_published,
+        };
+        self.wait_strategy
+            .wait_for_free_slots(n as i64, free_slots, first_wait);
     }
 
     /// Precondition: `sequence` is available for publication.

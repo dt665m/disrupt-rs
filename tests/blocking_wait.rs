@@ -53,6 +53,11 @@ for_both! {
     all_kinds_of_dependencies => round_trips;
     shutdown => shutdown_while_sleeping;
     gates => gates_wake_sleepers;
+    full_ring => producers_wait_for_free_slots;
+    full_ring_many_producers => many_producers_wait_for_free_slots;
+    full_ring_minimal_progress => producer_needs_only_its_own_slots;
+    full_ring_behind_gate => gate_frees_slots;
+    full_ring_clone_dropped => shutdown_after_clone_waited;
     foreign_barrier => foreign_barrier_may_do_anything;
 }
 
@@ -211,6 +216,150 @@ fn gates_wake_sleepers<W: WaitStrategy>(strategy: W) {
     assert_eq!((rx.recv(), rx.recv()), (Ok(2), Ok(3)));
     asleep();
     drop(producer);
+}
+
+/// Producer and consumer take turns waiting for each other, with batches up to the capacity.
+fn producers_wait_for_free_slots<W: WaitStrategy + Default>(_: W) {
+    let mut random = 0x2545_F491;
+    for size in [1, 2, 8] {
+        let handled = Arc::new(AtomicI64::new(0));
+        let handler_handled = handled.clone();
+        let mut handler_random = 0x4F6C_DD1D;
+        let mut producer = build_single_producer(size, || 0, W::default())
+            .handle_events_with(move |event: &i64, sequence, _| {
+                assert_eq!(*event, sequence);
+                // Sometimes about as long as the producer spins before it goes to sleep.
+                if sequence % 8 == 0 {
+                    for _ in 0..pseudo_random(&mut handler_random) % 3000 {
+                        hint::spin_loop();
+                    }
+                }
+                handler_handled.fetch_add(1, Ordering::Relaxed);
+            })
+            .build();
+        let start = Instant::now();
+        let mut next = 0;
+        while start.elapsed() < Duration::from_millis(500) {
+            for _ in 0..100 {
+                let n = 1 + pseudo_random(&mut random) as usize % size;
+                producer.batch_publish(n, |events| {
+                    for event in events {
+                        *event = next;
+                        next += 1;
+                    }
+                });
+            }
+            producer.publish(|event| *event = next);
+            next += 1;
+        }
+        drop(producer);
+        assert_eq!(handled.load(Ordering::Relaxed), next);
+    }
+}
+
+/// Producers with different batch sizes compete for slots that are freed in small portions.
+fn many_producers_wait_for_free_slots<W: WaitStrategy>(strategy: W) {
+    let (mut poller, builder) = build_multi_producer(64, || 0, strategy).event_poller();
+    let producer = builder.build();
+    let threads: Vec<_> = [1, 1, 1, 7, 33, 63, 64]
+        .into_iter()
+        .map(|n: usize| {
+            let mut producer = producer.clone();
+            thread::spawn(move || {
+                let start = Instant::now();
+                let mut published = 0;
+                while start.elapsed() < Duration::from_secs(1) {
+                    producer.batch_publish(n, |events| events.for_each(|event| *event = n));
+                    published += n;
+                }
+                published
+            })
+        })
+        .collect();
+    drop(producer);
+
+    let mut random = 0x9E37_79B9;
+    let mut polled = 0;
+    loop {
+        match poller.poll_take(1 + pseudo_random(&mut random) % 5) {
+            Ok(mut events) => polled += (&mut events).count(),
+            Err(Polling::NoEvents) => thread::yield_now(),
+            Err(Polling::Shutdown) => break,
+        }
+        if pseudo_random(&mut random).is_multiple_of(256) {
+            thread::sleep(Duration::from_millis(1)); // Let all producers fall asleep.
+        }
+    }
+    let published: usize = threads.into_iter().map(|t| t.join().unwrap()).sum();
+    assert_eq!(polled, published);
+}
+
+/// The consumer frees just enough slots and then does nothing until the producer is back.
+fn producer_needs_only_its_own_slots<W: WaitStrategy>(strategy: W) {
+    let (mut poller, builder) = build_single_producer(64, || (), strategy).event_poller();
+    let mut producer = builder.build();
+    producer.batch_publish(64, |_| {});
+    let (tx, rx) = mpsc::channel();
+    let batches = [1, 2, 31, 63, 64, 1];
+    let publisher = thread::spawn(move || {
+        for n in batches {
+            producer.batch_publish(n, |_| {});
+            tx.send(()).unwrap();
+        }
+    });
+    for n in batches {
+        thread::sleep(Duration::from_millis(10));
+        if n > 1 {
+            drop(poller.poll_take(n as u64 - 1).unwrap());
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(rx.try_recv().is_err(), "one slot is missing");
+        drop(poller.poll_take(1).unwrap());
+        rx.recv().unwrap();
+    }
+    publisher.join().unwrap();
+}
+
+/// The last stage waits for a gate, so only the gate can get the producer going again.
+fn gate_frees_slots<W: WaitStrategy>(strategy: W) {
+    let (builder, [gate]) = build_single_producer(8, || (), strategy).new_gates();
+    let mut producer = builder
+        .handle_events_with(|_: &(), _, _| {})
+        .and_then_with_dependents(std::slice::from_ref(&gate))
+        .handle_events_with(|_: &(), _, _| {})
+        .build();
+    let (tx, rx) = mpsc::channel();
+    let publisher = thread::spawn(move || {
+        for sequence in 0..40 {
+            producer.publish(|_| {});
+            tx.send(sequence).unwrap();
+        }
+    });
+    for opened in [-1, 0, 5, 20, 39] {
+        gate.set(opened);
+        let last = (opened + 8).min(39);
+        while rx.recv().unwrap() < last {}
+        thread::sleep(Duration::from_millis(10));
+        assert!(rx.try_recv().is_err(), "the gate is closed");
+    }
+    publisher.join().unwrap();
+}
+
+/// One clone is dropped while another one sleeps. The latter then shuts the disruptor down.
+fn shutdown_after_clone_waited<W: WaitStrategy>(strategy: W) {
+    let (mut poller, builder) = build_multi_producer(64, || (), strategy).event_poller();
+    let mut producer = builder.build();
+    let mut clone = producer.clone();
+    producer.batch_publish(64, |_| {});
+    let publisher = thread::spawn(move || clone.publish(|_| {}));
+    thread::sleep(Duration::from_millis(20));
+    drop(producer);
+    thread::sleep(Duration::from_millis(20));
+    assert!(!publisher.is_finished());
+    assert_eq!(poller.poll().unwrap().len(), 64);
+    publisher.join().unwrap();
+    assert_eq!(poller.poll().unwrap().len(), 1);
+    assert!(matches!(poller.poll(), Err(Polling::Shutdown)));
 }
 
 /// A barrier written by a user may block, panic and call the strategy.

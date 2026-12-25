@@ -85,6 +85,17 @@ pub trait WaitStrategy: Send + Sync + Clone + 'static {
 
     /// Called during build to hand producers a wakeup handle.
     fn notifier(&self) -> Self::Notifier;
+
+    /// Called by a producer in a loop until it could claim `n` slots. `free_slots` yields the number
+    /// of free slots. `first_wait` is false if this producer has waited for the same slots before.
+    ///
+    /// The default does not block: strategies from outside this crate make producers spin.
+    #[doc(hidden)]
+    #[inline]
+    fn wait_for_free_slots(&self, n: i64, free_slots: impl Barrier, first_wait: bool) {
+        let _ = (n, free_slots, first_wait);
+        hint::spin_loop();
+    }
 }
 
 /// Per-consumer stateful waiter; owns spin/backoff/park bookkeeping.
@@ -233,6 +244,10 @@ impl Waiter for YieldingWaiter {
 /// wake them when they advance, but only those waiters that can make progress (or must shut down).
 /// Waking is cheap when nobody sleeps on the sequence that advanced: no lock is taken.
 ///
+/// Producers that wait for free slots in [`publish`](crate::Producer::publish) or
+/// [`batch_publish`](crate::Producer::batch_publish) also spin for a moment and then sleep until the
+/// slowest consumer has freed enough slots.
+///
 /// If you advance a custom sequence yourself, call [`WakeupNotifier::wake`] after storing it.
 ///
 /// [`LiteBlockingWaitStrategy`] behaves the same.
@@ -247,6 +262,9 @@ impl BlockingWaitStrategy {
     ///
     /// This can reduce lock/park/unpark overhead under sustained high load, while still allowing
     /// threads to sleep when the system is mostly idle.
+    ///
+    /// Producers that wait for free slots spin at least this often too. They always spin for some
+    /// microseconds, even if `spin_tries` is lower.
     pub fn with_spin_tries(mut self, spin_tries: u32) -> Self {
         self.spin_tries = spin_tries;
         self
@@ -293,6 +311,11 @@ impl WaitStrategy for BlockingWaitStrategy {
             parker: Arc::clone(&self.parker),
         }
     }
+
+    #[inline]
+    fn wait_for_free_slots(&self, n: i64, free_slots: impl Barrier, first_wait: bool) {
+        wait_for_free_slots_blocking(&self.parker, self.spin_tries, n, free_slots, first_wait);
+    }
 }
 
 impl Waiter for BlockingWaiter {
@@ -322,6 +345,9 @@ impl LiteBlockingWaitStrategy {
     ///
     /// This can reduce lock/park/unpark overhead under sustained high load, while still allowing
     /// threads to sleep when the system is mostly idle.
+    ///
+    /// Producers that wait for free slots spin at least this often too. They always spin for some
+    /// microseconds, even if `spin_tries` is lower.
     pub fn with_spin_tries(mut self, spin_tries: u32) -> Self {
         self.spin_tries = spin_tries;
         self
@@ -368,6 +394,11 @@ impl WaitStrategy for LiteBlockingWaitStrategy {
             parker: Arc::clone(&self.parker),
         }
     }
+
+    #[inline]
+    fn wait_for_free_slots(&self, n: i64, free_slots: impl Barrier, first_wait: bool) {
+        wait_for_free_slots_blocking(&self.parker, self.spin_tries, n, free_slots, first_wait);
+    }
 }
 
 impl Waiter for LiteBlockingWaiter {
@@ -378,6 +409,40 @@ impl Waiter for LiteBlockingWaiter {
         shutdown: &CachePadded<AtomicI64>,
     ) -> WaitOutcome {
         wait_blocking(&self.parker, self.spin_tries, requested, barrier, shutdown)
+    }
+}
+
+/// How often a producer checks for free slots before it goes to sleep. Takes roughly as long as going
+/// to sleep and waking up, so waiting never costs much more than the better of the two.
+const PRODUCER_SPIN_TRIES: u32 = 1000;
+
+/// Shared by [`BlockingWaitStrategy`] and [`LiteBlockingWaitStrategy`].
+///
+/// Wakes up as soon as `n` slots are free. Waiting for more would save wakeups, but these slots may
+/// never come: a consumer or gate may wait for something that happens after this publication.
+#[cold]
+#[inline(never)]
+fn wait_for_free_slots_blocking(
+    parker: &Parker,
+    spin_tries: u32,
+    n: i64,
+    free_slots: impl Barrier,
+    first_wait: bool,
+) {
+    let ready = || free_slots.get_after(n) >= n;
+    if first_wait {
+        for _ in 0..spin_tries.max(PRODUCER_SPIN_TRIES) {
+            if ready() {
+                return;
+            }
+            hint::spin_loop();
+        }
+    }
+    match free_slots.sources() {
+        // SAFETY: Only barriers of this crate have sources. They just load atomics, so `ready` does
+        // not call into `parking_lot`.
+        Some(sources) => unsafe { parker.sleep_until(sources, ready) },
+        None => parker.sleep_until_scan(ready),
     }
 }
 
@@ -418,7 +483,7 @@ mod tests {
             atomic::{AtomicI64, AtomicUsize},
             mpsc, Arc,
         },
-        time::Duration,
+        time::{Duration, Instant},
     };
 
     struct TestBarrier {
@@ -694,6 +759,16 @@ mod tests {
         fn notifier(&self) -> Self::Notifier {
             self.strategy.notifier()
         }
+
+        fn wait_for_free_slots(&self, n: i64, free_slots: impl Barrier, first_wait: bool) {
+            self.waits.fetch_add(1, Ordering::Relaxed);
+            let free_slots = CountingBarrier {
+                barrier: &free_slots,
+                waiting_thread: thread::current().id(),
+                checks: &self.checks,
+            };
+            self.strategy.wait_for_free_slots(n, free_slots, first_wait);
+        }
     }
 
     impl<W: Waiter> Waiter for Counting<W> {
@@ -711,6 +786,85 @@ mod tests {
             };
             self.strategy.wait_for(requested, &barrier, shutdown)
         }
+    }
+
+    /// Fills a ring of 64 slots, then publishes one more event while the only consumer is paused.
+    /// Returns whether the producer goes to sleep within `limit`. Then the consumer goes on.
+    fn sleeps_while_ring_is_full<W: WaitStrategy>(
+        strategy: W,
+        parker: &Parker,
+        limit: Duration,
+    ) -> bool {
+        let (mut poller, builder) =
+            crate::build_single_producer(64, || (), strategy).event_poller();
+        let mut producer = builder.build();
+        (0..64).for_each(|_| crate::Producer::publish(&mut producer, |_| {}));
+        thread::scope(|scope| {
+            let waiting = scope.spawn(|| crate::Producer::publish(&mut producer, |_| {}));
+            // Do not panic before the producer can go on, or the scope never ends.
+            let start = Instant::now();
+            while !parker.is_armed() && start.elapsed() < limit {
+                thread::sleep(Duration::from_millis(2));
+            }
+            let sleeps = parker.is_armed();
+            let finished = waiting.is_finished();
+            drop(poller.poll().unwrap());
+            waiting.join().unwrap();
+            assert!(!finished);
+            assert_eq!(poller.poll().unwrap().len(), 1);
+            sleeps
+        })
+    }
+
+    fn assert_waiting_producer_sleeps<W: WaitStrategy>(strategy: W, parker: &Parker) {
+        let strategy = Counting {
+            strategy,
+            waits: Default::default(),
+            checks: Default::default(),
+        };
+        // The consumer is a poller that never waits, so all counts are from the producer.
+        let limit = Duration::from_secs(20);
+        assert!(sleeps_while_ring_is_full(strategy.clone(), parker, limit));
+        assert_eq!(strategy.waits.load(Ordering::Relaxed), 1);
+        let checks = strategy.checks.load(Ordering::Relaxed);
+        // One more while joining the queue.
+        assert!(checks <= PRODUCER_SPIN_TRIES as usize + 1, "{checks}");
+    }
+
+    #[test]
+    fn producer_sleeps_while_the_ring_is_full() {
+        let strategy = BlockingWaitStrategy::default();
+        assert_waiting_producer_sleeps(strategy.clone(), &strategy.parker);
+        let strategy = LiteBlockingWaitStrategy::default();
+        assert_waiting_producer_sleeps(strategy.clone(), &strategy.parker);
+    }
+
+    #[test]
+    fn producer_spins_with_user_defined_strategy() {
+        #[derive(Clone)]
+        struct UserDefined(BlockingWaitStrategy);
+
+        impl WaitStrategy for UserDefined {
+            type Waiter = BlockingWaiter;
+            type Notifier = BlockingNotifier;
+
+            fn new_waiter(&self) -> Self::Waiter {
+                self.0.new_waiter()
+            }
+
+            fn notifier(&self) -> Self::Notifier {
+                self.0.notifier()
+            }
+        }
+
+        let strategy = BlockingWaitStrategy::default();
+        let user_defined = UserDefined(strategy.clone());
+        let limit = Duration::from_millis(200);
+        assert!(!sleeps_while_ring_is_full(
+            user_defined,
+            &strategy.parker,
+            limit
+        ));
     }
 
     /// A wait costs its thread at most three looks at the barrier: before sleeping, while joining

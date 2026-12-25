@@ -249,6 +249,7 @@ where
             self.shared.consumers,
             consumer_barrier,
             self.shared.notifier.clone(),
+            self.shared.wait_strategy.clone(),
         )
     }
 }
@@ -359,6 +360,7 @@ where
             self.shared.consumers,
             consumer_barrier,
             self.shared.notifier.clone(),
+            self.shared.wait_strategy.clone(),
         )
     }
 }
