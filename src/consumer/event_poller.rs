@@ -261,13 +261,15 @@ where
             return Err(Polling::Shutdown);
         }
 
-        let available = self.dependent_barrier.get_after(sequence);
+        let max_sequence = cursor_at.saturating_add_unsigned(limit);
+        let available = self
+            .dependent_barrier
+            .get_after_up_to(sequence, max_sequence);
         if available < sequence {
             return Err(Polling::NoEvents);
         }
         fence(Ordering::Acquire);
 
-        let max_sequence = cursor_at.saturating_add_unsigned(limit);
         let available = std::cmp::min(available, max_sequence);
 
         Ok(EventGuard {
@@ -313,6 +315,7 @@ where
 mod tests {
     use super::*;
     use crate::consumer::SingleConsumerBarrier;
+    use crate::producer::multi::tests::count_words_scanned;
     use crate::ringbuffer::RingBuffer;
     use crate::wait_strategies::{NoopWakeupNotifier, WaitStrategy};
     use crate::Producer;
@@ -401,5 +404,66 @@ mod tests {
         drop(guard);
 
         assert_eq!(poller.poll_wait(&mut waiter).err(), Some(Polling::Shutdown));
+    }
+
+    #[test]
+    fn poll_take_only_scans_up_to_limit() {
+        let size = 64 * 16;
+        let builder = crate::build_multi_producer(size, || 0_i64, crate::BusySpin);
+        let (mut poller, builder) = builder.event_poller();
+        let mut producer = builder.build();
+
+        let mut expected = 0;
+        // Several laps so the backlog also wraps around the ring.
+        for _ in 0..3 {
+            for i in 0..size as i64 - 100 {
+                producer.publish(|e| *e = expected + i);
+            }
+
+            let mut words_scanned = 0;
+            loop {
+                let (polled, words) = count_words_scanned(|| poller.poll_take(64));
+                // 64 slots can at most touch two words of 64 bits.
+                assert!(words <= 2, "scanned {words} words for 64 events");
+                words_scanned += words;
+
+                let Ok(mut guard) = polled else { break };
+                assert!(guard.len() <= 64);
+                for (sequence, event) in &mut guard {
+                    assert_eq!((sequence, *event), (expected, expected));
+                    expected += 1;
+                }
+            }
+            // Linear in the size of the backlog and not quadratic (about 120 words).
+            assert!(words_scanned <= 2 * (size / 64 + 1), "{words_scanned}");
+        }
+        assert_eq!(expected, 3 * (size as i64 - 100));
+    }
+
+    #[test]
+    fn poll_take_limits_on_full_multi_producer_ring() {
+        let size = 128;
+        let builder = crate::build_multi_producer(size, || 0_i64, crate::BusySpin);
+        let (mut poller, builder) = builder.event_poller();
+        let mut producer = builder.build();
+
+        for round in 0..3 {
+            assert_eq!(poller.poll_take(0).err(), Some(Polling::NoEvents));
+            assert_eq!(poller.poll_take(u64::MAX).err(), Some(Polling::NoEvents));
+
+            while producer.try_publish(|e| *e = round).is_ok() {}
+
+            // An empty guard does not advance the poller.
+            assert_eq!(poller.poll_take(0).expect("events published").len(), 0);
+            assert_eq!(poller.poll_take(1).expect("events published").len(), 1);
+            assert_eq!(poller.poll_take(64).expect("events published").len(), 64);
+            assert_eq!(
+                poller.poll_take(u64::MAX).expect("events published").len(),
+                size - 65
+            );
+        }
+
+        drop(producer);
+        assert_eq!(poller.poll_take(0).err(), Some(Polling::Shutdown));
     }
 }

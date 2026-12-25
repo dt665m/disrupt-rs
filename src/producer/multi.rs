@@ -405,11 +405,19 @@ impl MultiProducerBarrier {
 impl Barrier for MultiProducerBarrier {
     #[inline]
     fn get_after(&self, prev: Sequence) -> Sequence {
+        self.get_after_up_to(prev, Sequence::MAX)
+    }
+
+    #[inline]
+    fn get_after_up_to(&self, prev: Sequence, max: Sequence) -> Sequence {
         let mut availability_flag = self.calculate_availability_flag(prev);
         let (mut availability_index, mut bit_index) = self.calculate_availability_indices(prev);
         let mut sequence = prev;
 
         loop {
+            #[cfg(test)]
+            tests::WORDS_SCANNED.set(tests::WORDS_SCANNED.get() + 1);
+
             let word = self
                 .availability_at(availability_index)
                 .load(Ordering::Relaxed);
@@ -435,6 +443,9 @@ impl Barrier for MultiProducerBarrier {
 
             // Entire remaining part of this word is contiguous and available.
             sequence += bits_remaining as i64;
+            if sequence > max {
+                return sequence - 1;
+            }
             availability_index += 1;
             bit_index = 0;
 
@@ -454,8 +465,21 @@ impl ProducerBarrier for MultiProducerBarrier {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Number of availability words loaded by scans on this thread.
+        pub(crate) static WORDS_SCANNED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Returns the result of `f` and the number of availability words it scanned.
+    pub(crate) fn count_words_scanned<R>(f: impl FnOnce() -> R) -> (R, usize) {
+        let before = WORDS_SCANNED.get();
+        let result = f();
+        (result, WORDS_SCANNED.get() - before)
+    }
 
     #[test]
     fn log2() {
@@ -521,5 +545,84 @@ mod tests {
         barrier.publish_range_relaxed(200, 100);
         // Verify published:
         assert_eq!(barrier.get_after(199), 299);
+    }
+
+    /// Limits that matter for a ring of `size`: around word and ring boundaries and "no limit".
+    fn interesting_limits(size: i64) -> Vec<i64> {
+        let mut limits = vec![0, 1, 2, 62, 63, 64, 65, 66, 127, 128, 129];
+        limits.extend([size - 1, size, size + 1, 2 * size, i64::MAX]);
+        limits
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // Too slow with that many combinations.
+    fn bounded_scan_equals_clamped_unbounded_scan() {
+        for size in [64_i64, 128, 256] {
+            let limits = interesting_limits(size);
+            // Starting positions in both odd and even rounds.
+            for start in 0..2 * size + 2 {
+                let barrier = MultiProducerBarrier::new(size as usize);
+                barrier.publish_range_relaxed(0, start);
+
+                // From nothing published up to and including a completely full ring.
+                for published in 0..=size {
+                    if published > 0 {
+                        barrier.publish_range_relaxed(start + published - 1, 1);
+                    }
+                    let unbounded = barrier.get_after(start);
+                    assert_eq!(unbounded, start + published - 1);
+
+                    for &limit in &limits {
+                        let max = (start - 1).saturating_add(limit);
+                        let bounded = barrier.get_after_up_to(start, max);
+                        let case = (size, start, published, limit);
+                        assert_eq!(bounded.min(max), unbounded.min(max), "{case:?}");
+                        // Never reports anything unpublished, also not beyond `max`.
+                        assert!(bounded <= unbounded, "{case:?}");
+                        // A limit of zero must still tell if there is anything published.
+                        assert_eq!(bounded < start, unbounded < start, "{case:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_scan_stops_at_unpublished_gap() {
+        let size = 256;
+        // The published range wraps around the ring.
+        let start = 200;
+        for gap in start..start + size {
+            let barrier = MultiProducerBarrier::new(size as usize);
+            barrier.publish_range_relaxed(0, gap);
+            // Another producer has published everything after the gap.
+            barrier.publish_range_relaxed(gap + 1, start + size - gap - 1);
+
+            for limit in interesting_limits(size) {
+                let max = (start - 1).saturating_add(limit);
+                let available = barrier.get_after_up_to(start, max);
+                assert!(available < gap);
+                assert_eq!(available.min(max), max.min(gap - 1));
+            }
+        }
+    }
+
+    #[test]
+    fn words_scanned_is_bounded_by_max() {
+        let size = 64 * 64;
+        for start in [0, 1, 63, 64, size - 1, size, size + 65] {
+            let barrier = MultiProducerBarrier::new(size as usize);
+            // Full ring.
+            barrier.publish_range_relaxed(0, start + size);
+
+            for limit in [1, 63, 64, 65, 1000, size] {
+                let max = start + limit - 1;
+                let (available, words) =
+                    count_words_scanned(|| barrier.get_after_up_to(start, max));
+                assert!(available >= max);
+                // Exactly the words that hold the slots from `start` to `max`.
+                assert_eq!(words as i64, max / 64 - start / 64 + 1);
+            }
+        }
     }
 }
