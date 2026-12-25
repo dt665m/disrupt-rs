@@ -4,7 +4,7 @@ use thiserror::Error;
 pub mod multi;
 pub mod single;
 
-use crate::{barrier::Barrier, ringbuffer::RingBuffer, Sequence};
+use crate::{barrier::Barrier, parker::Sources, ringbuffer::RingBuffer, Sequence};
 use std::sync::{atomic::AtomicI64, Arc};
 
 /// Barrier for producers.
@@ -13,6 +13,32 @@ pub trait ProducerBarrier: Barrier {
     /// Publishes the sequence number that is now available for being read by consumers.
     /// (The sequence number is stored with [`std::sync::atomic::Ordering::Release`] semantics.)
     fn publish(&self, sequence: Sequence);
+}
+
+/// The number of free slots as a barrier, so that a producer can wait for it like a consumer waits
+/// for a sequence.
+struct FreeSlots<'a, C, F> {
+    consumer_barrier: &'a C,
+    capacity: Sequence,
+    /// Loads the last sequence claimed by a producer. Runs under the lock of the blocking wait
+    /// strategies, see [`Barrier::sources`], so it may only load atomics.
+    last_claimed: F,
+}
+
+impl<C, F> Barrier for FreeSlots<'_, C, F>
+where
+    C: Barrier,
+    F: Fn() -> Sequence + Send + Sync,
+{
+    fn get_after(&self, _prev: Sequence) -> Sequence {
+        let last_claimed = (self.last_claimed)();
+        self.consumer_barrier.get_after(last_claimed) - (last_claimed - self.capacity)
+    }
+
+    /// Without the claimed sequence: advancing it never frees a slot.
+    fn sources(&self) -> Option<Sources> {
+        self.consumer_barrier.sources()
+    }
 }
 
 /// Error indicating that the ring buffer is full.
@@ -181,7 +207,15 @@ pub trait Producer<E> {
 
     /// Publish an Event into the Disruptor.
     ///
-    /// Spins until there is an available slot in case the ring buffer is full.
+    /// Waits until there is an available slot in case the ring buffer is full: with
+    /// [`BlockingWaitStrategy`](crate::BlockingWaitStrategy) and
+    /// [`LiteBlockingWaitStrategy`](crate::LiteBlockingWaitStrategy) the thread spins for a moment and
+    /// then sleeps, with all other strategies it spins.
+    ///
+    /// There is no timeout: if a consumer is gone (its handler panicked or its
+    /// [`EventPoller`](crate::EventPoller) was dropped) this waits forever once the ring buffer is
+    /// full. A sleeping thread shows no CPU load in that case. Use [`Self::try_publish`] if you need
+    /// to detect it.
     ///
     /// # Examples
     ///
@@ -207,13 +241,14 @@ pub trait Producer<E> {
 
     /// Publish a batch of Events into the Disruptor.
     ///
-    /// Spins until there are enough available slots in the ring buffer.
+    /// Waits until there are enough available slots in the ring buffer, in the same way as
+    /// [`Self::publish`].
     ///
     /// Note, publishing a batch of zero elements is a no-op (only wasting cycles).
     ///
     /// # Warning
     /// If `n` is larger than the ring buffer size, the batch can never fit and this method will
-    /// spin forever (livelock).
+    /// wait forever.
     ///
     /// # Examples
     ///
