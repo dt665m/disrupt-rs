@@ -33,6 +33,9 @@ for i in 0..10 {
 }
 ```
 
+With slow handlers and several stages, add `.max_batch_size(64)` before a handler to release its backlog in steps
+instead of all at once. See `ProcessorSettings::max_batch_size` for when it helps and when it hurts.
+
 ### Event poller
 
 ```rust
