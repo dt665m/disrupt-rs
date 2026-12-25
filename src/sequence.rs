@@ -1,4 +1,4 @@
-use crate::wait_strategies::WakeupNotifier;
+use crate::{parker::Sources, wait_strategies::WakeupNotifier};
 use crossbeam_utils::CachePadded;
 use std::sync::{
     atomic::{AtomicI64, Ordering},
@@ -39,6 +39,11 @@ impl DependentSequence {
     pub(crate) fn compare_and_set(&self, current: i64, new: i64) -> Result<i64, i64> {
         self.0
             .compare_exchange(current, new, Ordering::AcqRel, Ordering::Acquire)
+    }
+
+    /// Identifies this sequence (the same for all clones) to sleeping threads that depend on it.
+    pub(crate) fn source(&self) -> Sources {
+        Sources::of(&*self.0)
     }
 }
 
@@ -86,14 +91,14 @@ impl<N: WakeupNotifier> GatedSequence<N> {
     /// using blocking wait strategies are properly notified.
     pub fn set(&self, v: i64) {
         self.inner.set(v);
-        self.notifier.wake();
+        self.notifier.wake_from(self.inner.source());
     }
 
     /// Compare and set the value, waking consumers only on success.
     pub fn compare_and_set(&self, current: i64, new: i64) -> Result<i64, i64> {
         let result = self.inner.compare_and_set(current, new);
         if result.is_ok() {
-            self.notifier.wake();
+            self.notifier.wake_from(self.inner.source());
         }
         result
     }

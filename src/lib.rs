@@ -291,6 +291,7 @@ pub mod builder;
 mod consumer;
 mod cursor;
 mod event_handler;
+mod parker;
 mod producer;
 mod ringbuffer;
 mod sequence;

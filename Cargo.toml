@@ -13,7 +13,7 @@ license = "MIT"
 crossbeam-utils = "0.8"
 core_affinity = "0.8.1"
 thiserror = "2.0"
-parking_lot = "0.12.5"
+parking_lot_core = "0.9.12"
 
 [dev-dependencies]
 criterion = "0.8"

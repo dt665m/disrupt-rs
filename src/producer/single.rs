@@ -3,6 +3,7 @@ use crate::{
     barrier::{Barrier, NONE},
     consumer::Consumer,
     cursor::Cursor,
+    parker::Sources,
     producer::ProducerBarrier,
     ringbuffer::RingBuffer,
     wait_strategies::{WaitStrategy, WakeupNotifier},
@@ -155,7 +156,8 @@ where
         update(event);
         // Publish by publishing `sequence`.
         self.producer_barrier.publish(sequence);
-        self.notifier.wake();
+        self.notifier
+            .wake_from(self.producer_barrier.cursor.source());
         // Update sequence that will be published the next time.
         self.sequence += 1;
         sequence
@@ -176,7 +178,8 @@ where
         updates(iter);
         // Publish batch by publishing `upper`.
         self.producer_barrier.publish(upper);
-        self.notifier.wake();
+        self.notifier
+            .wake_from(self.producer_barrier.cursor.source());
         // Update sequence that will be published the next time.
         self.sequence += n;
         upper
@@ -216,6 +219,10 @@ impl Barrier for SingleProducerBarrier {
     #[inline]
     fn get_after(&self, _prev: Sequence) -> Sequence {
         self.cursor.relaxed_value()
+    }
+
+    fn sources(&self) -> Option<Sources> {
+        Some(self.cursor.source())
     }
 }
 
