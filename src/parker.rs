@@ -19,7 +19,9 @@
 //!
 //! Unparking a thread is a system call. To keep it cheap to publish to many sleepers, a scan
 //! unparks at most [`MAX_UNPARKED`] ready threads. If more are ready, the woken threads scan before
-//! they do anything else. So whenever a sleeper is ready, some running thread is about to scan.
+//! they do anything else. So whenever a sleeper is ready, some runnable thread is about to scan.
+//! Sleepers with a barrier from outside this crate are not covered by that limit: every scan wakes
+//! all of them (see [`Parker::sleep_until_scan`]).
 
 use crossbeam_utils::CachePadded;
 use parking_lot_core::{
