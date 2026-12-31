@@ -1,57 +1,48 @@
-use disrupt_rs::*;
+use disrupt_rs::{BusySpin, Producer, Sequence, build_multi_producer};
+use std::thread;
 
-#[derive(Debug)]
 enum Event {
-    Login {
-        id: i32,
-    },
-    Logout {
-        id: i32,
-    },
+    Login(u32),
+    Logout(u32),
     Order {
-        user_id: i32,
-        price: f64,
-        quantity: i32,
+        user_id: u32,
+        price: u64,
+        quantity: u64,
     },
     Heartbeat,
 }
 
 fn main() {
-    let factory = || Event::Heartbeat;
-
-    let processor = |e: &Event, _sequence: Sequence, _end_of_batch: bool| match e {
-        Event::Login { id } => {
-            let _ = id;
-        }
-        Event::Logout { id } => {
-            let _ = id;
-        }
-        Event::Order {
-            user_id,
-            price,
-            quantity,
-        } => {
-            let _ = (user_id, price, quantity);
-        }
-        Event::Heartbeat => {}
-    };
-
-    let mut producer = disrupt_rs::build_multi_producer(64, factory, BusySpin)
-        .handle_events_with(processor)
+    let mut producer = build_multi_producer(64, || Event::Heartbeat, BusySpin)
+        .handle_events_with(|event: &Event, sequence: Sequence, _| match event {
+            Event::Login(id) => println!("{sequence} login {id}"),
+            Event::Logout(id) => println!("{sequence} logout {id}"),
+            Event::Order {
+                user_id,
+                price,
+                quantity,
+            } => {
+                println!("{sequence} order {user_id} total {}", price * quantity);
+            }
+            Event::Heartbeat => println!("{sequence} heartbeat"),
+        })
         .build();
 
-    let mut login_producer = producer.clone();
-    let mut logout_producer = producer.clone();
-    let mut order_producer = producer.clone();
-
-    login_producer.publish(|e| *e = Event::Login { id: 1 });
-    order_producer.publish(|e| {
-        *e = Event::Order {
-            user_id: 1,
-            price: 100.0,
-            quantity: 10,
+    thread::scope(|scope| {
+        for user_id in 1..=2 {
+            let mut session = producer.clone();
+            scope.spawn(move || {
+                session.publish(|event| *event = Event::Login(user_id));
+                session.publish(|event| {
+                    *event = Event::Order {
+                        user_id,
+                        price: 100,
+                        quantity: 10,
+                    };
+                });
+                session.publish(|event| *event = Event::Logout(user_id));
+            });
         }
     });
-    logout_producer.publish(|e| *e = Event::Logout { id: 1 });
-    producer.publish(|e| *e = Event::Heartbeat);
+    producer.publish(|event| *event = Event::Heartbeat);
 }

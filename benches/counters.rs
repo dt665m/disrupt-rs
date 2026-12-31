@@ -1,199 +1,93 @@
-// Credit for this simple eval setup goes to this post: https://medium.com/@trunghuynh/rust-101-rust-crossbeam-vs-java-disruptor-a-wow-feeling-27eaffcda9cb
-// However, this benchmark proves that, disruptor implementation in rust still beats crossbeam on Intel CPUs.  On M1 & AMD, crossbeam is faster in MPSC.
-// For more details, see: https://github.com/nicholassm/disruptor-rs/issues/7#issuecomment-2094341906
-
-use criterion::{criterion_group, criterion_main, Criterion};
-use crossbeam::channel::*;
-use disrupt_rs::{build_multi_producer, build_single_producer, BusySpin, Producer};
+// Workload inspired by https://medium.com/@trunghuynh/rust-101-rust-crossbeam-vs-java-disruptor-a-wow-feeling-27eaffcda9cb
+use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use crossbeam_channel::bounded;
+use disrupt_rs::{BusySpin, Producer, build_multi_producer, build_single_producer};
 use std::{
     hint::black_box,
     sync::{
-        atomic::{AtomicI32, Ordering},
         Arc,
+        atomic::{AtomicUsize, Ordering::Relaxed},
     },
-    thread::{self, JoinHandle},
+    thread,
 };
 
-const BUF_SIZE: usize = 32_768;
-const MAX_PRODUCER_EVENTS: usize = 10_000_000;
+const CAPACITY: usize = 32_768;
 const BATCH_SIZE: usize = 2_000;
+const EVENTS_PER_PRODUCER: usize = BATCH_SIZE * 128;
 
-fn crossbeam_spsc() {
-    let (s, r) = bounded(BUF_SIZE);
-
-    // Producer
-    let t1 = thread::spawn(move || {
-        for _ in 0..MAX_PRODUCER_EVENTS {
-            s.send(1).unwrap();
-        }
-    });
-
-    let sink = Arc::new(AtomicI32::new(0)); //bcos we read and print value from main thread
-    let sink_clone = Arc::clone(&sink);
-    // Consumer
-    let c1: JoinHandle<()> = thread::spawn(move || {
-        for msg in r {
-            sink_clone.fetch_add(msg, Ordering::Release);
-        }
-    });
-
-    let _ = t1.join();
-    let _ = c1.join();
-
-    sink.load(Ordering::Acquire);
-}
-
-fn crossbeam_mpsc() {
-    let (s, r) = bounded(BUF_SIZE);
-    let s2 = s.clone();
-
-    // Producer 1
-    let t1 = thread::spawn(move || {
-        for _ in 0..MAX_PRODUCER_EVENTS {
-            s.send(black_box(1)).unwrap();
-        }
-    });
-
-    // Producer 2
-    let t2 = thread::spawn(move || {
-        for _ in 0..MAX_PRODUCER_EVENTS {
-            s2.send(black_box(1)).unwrap();
-        }
-    });
-
-    let sink = Arc::new(AtomicI32::new(0)); //bcos we read and print value from main thread
-    let sink_clone = Arc::clone(&sink);
-    // Consumer
-    let c1: JoinHandle<()> = thread::spawn(move || {
-        for msg in r {
-            sink_clone.fetch_add(msg, Ordering::Release);
-        }
-    });
-
-    let _ = t1.join();
-    let _ = t2.join();
-    let _ = c1.join();
-
-    sink.load(Ordering::Acquire);
-}
-
-fn crossbeam_spsc_benchmark(c: &mut Criterion) {
-    c.bench_function("crossbeam_spsc", |b| {
-        b.iter(|| {
-            crossbeam_spsc();
+fn channel(producers: usize) {
+    let (tx, rx) = bounded(CAPACITY);
+    let total = AtomicUsize::new(0);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            for value in rx {
+                total.fetch_add(value, Relaxed);
+            }
         });
-    });
-}
-
-fn crossbeam_mpsc_benchmark(c: &mut Criterion) {
-    c.bench_function("crossbeam_mpsc", |b| {
-        b.iter(|| {
-            crossbeam_mpsc();
-        });
-    });
-}
-
-struct Event {
-    val: i32,
-}
-
-fn disruptor_spsc() {
-    let factory = || Event { val: 0 }; //to initialize disruptor
-
-    let sink = Arc::new(AtomicI32::new(0)); //bcos we read and print value from main thread
-                                            // Consumer
-    let processor = {
-        let sink = Arc::clone(&sink);
-        move |event: &Event, _sequence: i64, _end_of_batch: bool| {
-            sink.fetch_add(event.val, Ordering::Release);
+        for _ in 0..producers {
+            let tx = tx.clone();
+            scope.spawn(move || {
+                for _ in 0..EVENTS_PER_PRODUCER {
+                    tx.send(black_box(1)).unwrap();
+                }
+            });
         }
+        drop(tx);
+    });
+    assert_eq!(total.into_inner(), producers * EVENTS_PER_PRODUCER);
+}
+
+fn publish(mut producer: impl Producer<usize>) {
+    for _ in 0..EVENTS_PER_PRODUCER / BATCH_SIZE {
+        producer.batch_publish(BATCH_SIZE, |slots| {
+            for value in slots {
+                *value = black_box(1);
+            }
+        });
+    }
+}
+
+fn disruptor(producers: usize) {
+    let total = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&total);
+    let receive = move |value: &usize, _, _| {
+        counter.fetch_add(*value, Relaxed);
     };
-
-    let mut producer = build_single_producer(BUF_SIZE, factory, BusySpin)
-        .handle_events_with(processor)
-        .build();
-
-    // Publish into the Disruptor.
-    thread::scope(|s| {
-        s.spawn(move || {
-            for _ in 0..MAX_PRODUCER_EVENTS / BATCH_SIZE {
-                producer.batch_publish(BATCH_SIZE, |iter| {
-                    for e in iter {
-                        e.val = black_box(1);
-                    }
-                });
+    thread::scope(|scope| {
+        if producers == 1 {
+            let producer = build_single_producer(CAPACITY, || 0, BusySpin)
+                .handle_events_with(receive)
+                .build();
+            scope.spawn(move || publish(producer));
+        } else {
+            let producer = build_multi_producer(CAPACITY, || 0, BusySpin)
+                .handle_events_with(receive)
+                .build();
+            for _ in 0..producers {
+                let producer = producer.clone();
+                scope.spawn(move || publish(producer));
             }
-        });
-    });
-
-    sink.load(Ordering::Acquire);
-}
-
-fn disruptor_mpsc() {
-    let factory = || Event { val: 0 }; //to initialize disruptor
-
-    let sink = Arc::new(AtomicI32::new(0)); //bcos we read and print value from main thread
-                                            // Consumer
-    let processor = {
-        let sink = Arc::clone(&sink);
-        move |event: &Event, _sequence: i64, _end_of_batch: bool| {
-            sink.fetch_add(event.val, Ordering::Release);
         }
-    };
-
-    let mut producer1 = build_multi_producer(BUF_SIZE, factory, BusySpin)
-        .handle_events_with(processor)
-        .build();
-
-    let mut producer2 = producer1.clone();
-
-    // Publish into the Disruptor.
-    thread::scope(|s| {
-        s.spawn(move || {
-            for _ in 0..MAX_PRODUCER_EVENTS / BATCH_SIZE {
-                producer1.batch_publish(BATCH_SIZE, |iter| {
-                    for e in iter {
-                        e.val = black_box(1);
-                    }
-                });
-            }
-        });
-
-        s.spawn(move || {
-            for _ in 0..MAX_PRODUCER_EVENTS / BATCH_SIZE {
-                producer2.batch_publish(BATCH_SIZE, |iter| {
-                    for e in iter {
-                        e.val = 1;
-                    }
-                });
-            }
-        });
     });
-
-    sink.load(Ordering::Acquire);
+    assert_eq!(total.load(Relaxed), producers * EVENTS_PER_PRODUCER);
 }
 
-fn disruptor_spsc_benchmark(c: &mut Criterion) {
-    c.bench_function("disruptor_spsc", |b| {
-        b.iter(|| {
-            disruptor_spsc();
+fn counters(c: &mut Criterion) {
+    // Include initialization, publishing, draining and joining for both transports.
+    let mut group = c.benchmark_group("atomic_counters_end_to_end");
+    for (mode, producers) in [("spsc", 1), ("mpsc", 2)] {
+        group.throughput(Throughput::Elements(
+            (producers * EVENTS_PER_PRODUCER) as u64,
+        ));
+        group.bench_function(BenchmarkId::new("crossbeam_send", mode), |b| {
+            b.iter(|| channel(producers))
         });
-    });
+        group.bench_function(
+            BenchmarkId::new(format!("disruptor_batch_{BATCH_SIZE}"), mode),
+            |b| b.iter(|| disruptor(producers)),
+        );
+    }
 }
 
-fn disruptor_mpsc_benchmark(c: &mut Criterion) {
-    c.bench_function("disruptor_mpsc", |b| {
-        b.iter(|| {
-            disruptor_mpsc();
-        });
-    });
-}
-
-criterion_group!(
-    counters,
-    crossbeam_spsc_benchmark,
-    disruptor_spsc_benchmark,
-    crossbeam_mpsc_benchmark,
-    disruptor_mpsc_benchmark
-);
-criterion_main!(counters);
+criterion_group!(benches, counters);
+criterion_main!(benches);

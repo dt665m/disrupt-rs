@@ -1,306 +1,345 @@
-//! Module for building the Disruptor and adding event handlers.
-//!
-//! Use [build_single_producer] or [build_multi_producer] to get started.
+//! Set up publishers and consumer stages with [`build_single_producer`] or
+//! [`build_multi_producer`].
 
 use crate::{
-    affinity::cpu_has_core_else_panic,
-    barrier::{Barrier, NONE},
-    consumer::{event_poller::EventPoller, start_processor, start_processor_with_state, Consumer},
+    affinity::checked_core,
+    barrier::Barrier,
+    consumer::{
+        Consumers, MultiConsumerBarrier, MultiConsumerDependentsBarrier, Processor,
+        SingleConsumerBarrier, event_poller::EventPoller,
+    },
     cursor::Cursor,
     event_handler::{EventHandler, EventHandlerWithState},
-    producer::{multi::MultiProducerBarrier, single::SingleProducerBarrier},
+    producer::{
+        ProducerState,
+        multi::{MultiProducer, MultiProducerBarrier},
+        single::{SingleProducer, SingleProducerBarrier},
+    },
     ringbuffer::RingBuffer,
+    sequence::GatedSequence,
     wait_strategies::WaitStrategy,
 };
 use core_affinity::CoreId;
-use crossbeam_utils::CachePadded;
-use std::sync::{atomic::AtomicI64, Arc};
+use std::{marker::PhantomData, sync::Arc};
 
-use self::{multi::MPBuilder, single::SPBuilder};
-
-pub mod multi;
-pub mod single;
-
-/// State: No consumers (yet).
+/// No consumers in the current stage.
 pub struct NC;
-/// State: Single consumer.
+/// One consumer in the current stage.
 pub struct SC;
-/// State: Multiple consumers.
+/// Multiple consumers in the current stage.
 pub struct MC;
 
-/// Build a single producer Disruptor. Use this if you only need to publish events from one thread.
-///
-/// For using a producer see [Producer](crate::producer::Producer).
-///
-/// # Examples
+/// Start a ring with a single publisher. `size` must be a power of two.
+/// The factory initializes each slot once.
 ///
 /// ```
-///# use disrupt_rs::*;
-///#
-/// // The example data entity on the ring buffer.
-/// struct Event {
-///     price: f64
-/// }
-/// let factory = || { Event { price: 0.0 }};
-///# let processor1 = |e: &Event, _, _| {};
-///# let processor2 = |e: &Event, _, _| {};
-///# let processor3 = |e: &Event, _, _| {};
-/// let mut producer = build_single_producer(8, factory, BusySpin)
-///    .handle_events_with(processor1)
-///    .handle_events_with(processor2)
-///    .and_then()
-///        // `processor3` only reads events after the other two processors are done reading.
-///        .handle_events_with(processor3)
-///    .build();
+/// use disrupt_rs::{build_single_producer, BusySpin, Producer};
 ///
-/// // Now use the `producer` to publish events.
+/// let mut producer = build_single_producer(8, || 0, BusySpin)
+///     .handle_events_with(|value: &i32, _, _| assert_eq!(*value, 42))
+///     .build();
+/// producer.publish(|value| *value = 42);
 /// ```
 pub fn build_single_producer<E, W, F>(
     size: usize,
     event_factory: F,
     wait_strategy: W,
-) -> SPBuilder<NC, E, W, SingleProducerBarrier>
+) -> single::SPBuilder<NC, E, W, SingleProducerBarrier>
 where
     F: FnMut() -> E,
-    E: 'static + Send + Sync,
-    W: 'static + WaitStrategy,
+    E: Send + Sync + 'static,
+    W: WaitStrategy,
 {
-    let producer_barrier = Arc::new(SingleProducerBarrier::new());
-    let dependent_barrier = Arc::clone(&producer_barrier);
-    SPBuilder::new(
-        size,
-        event_factory,
-        wait_strategy,
-        producer_barrier,
-        dependent_barrier,
-    )
+    let barrier = Arc::new(SingleProducerBarrier {
+        cursor: Cursor::new(),
+    });
+    single::SPBuilder::new(Pipeline::new(size, event_factory, wait_strategy), barrier)
 }
 
-/// Build a multi producer Disruptor. Use this if you need to publish events from many threads.
-///
-/// For using a producer see [Producer](crate::producer::Producer).
-///
-/// # Examples
+/// Start a ring with cloneable publishers. `size` must be a power of two
+/// and at least 64. Events are delivered in claim order across all handles.
 ///
 /// ```
-///# use disrupt_rs::*;
-///#
-/// // The example data entity on the ring buffer.
-/// struct Event {
-///     price: f64
-/// }
-/// let factory = || { Event { price: 0.0 }};
-///# let processor1 = |e: &Event, _, _| {};
-///# let processor2 = |e: &Event, _, _| {};
-///# let processor3 = |e: &Event, _, _| {};
-/// let mut producer1 = build_multi_producer(64, factory, BusySpin)
-///    .handle_events_with(processor1)
-///    .handle_events_with(processor2)
-///    .and_then()
-///        // `processor3` only reads events after the other two processors are done reading.
-///        .handle_events_with(processor3)
-///    .build();
+/// use disrupt_rs::{build_multi_producer, BusySpin, Producer};
 ///
-/// let mut producer2 = producer1.clone();
-///
-/// // Now two threads can get a Producer each.
+/// let (mut reader, builder) = build_multi_producer(64, || 0, BusySpin).event_poller();
+/// let mut first = builder.build();
+/// let mut second = first.clone();
+/// first.publish(|e| *e = 1);
+/// second.publish(|e| *e = 2);
+/// assert_eq!(reader.poll().unwrap().len(), 2);
 /// ```
 pub fn build_multi_producer<E, W, F>(
     size: usize,
     event_factory: F,
     wait_strategy: W,
-) -> MPBuilder<NC, E, W, MultiProducerBarrier>
+) -> multi::MPBuilder<NC, E, W, MultiProducerBarrier>
 where
     F: FnMut() -> E,
-    E: 'static + Send + Sync,
-    W: 'static + WaitStrategy,
-{
-    let producer_barrier = Arc::new(MultiProducerBarrier::new(size));
-    let dependent_barrier = Arc::clone(&producer_barrier);
-    MPBuilder::new(
-        size,
-        event_factory,
-        wait_strategy,
-        producer_barrier,
-        dependent_barrier,
-    )
-}
-
-/// The processor's thread name and CPU affinity can be set via the builders that implement this trait.
-///
-/// # Examples
-///
-/// ```
-///# #[cfg(miri)] fn main() {}
-///# #[cfg(not(miri))]
-///# fn main() {
-///# use disrupt_rs::*;
-///#
-/// // The example data entity on the ring buffer.
-/// struct Event {
-///     price: f64
-/// }
-/// let factory = || { Event { price: 0.0 }};
-///# let processor1 = |e: &Event, _, _| {};
-///# let processor2 = |e: &Event, _, _| {};
-///# let processor3 = |e: &Event, _, _| {};
-/// let mut producer = build_single_producer(8, factory, BusySpin)
-///    // Processor 1 is pinned and has a custom name.
-///    .pin_at_core(1).thread_name("my_processor").handle_events_with(processor1)
-///    // Processor 2 is not pinned and gets a generic name.
-///    .handle_events_with(processor2)
-///    // Processor 3 is pinned and gets a generic name.
-///    .pin_at_core(2).handle_events_with(processor3)
-///    .build();
-///# }
-/// ```
-pub trait ProcessorSettings<E, W>: Sized
-where
+    E: Send + Sync + 'static,
     W: WaitStrategy,
 {
+    assert!(
+        size >= 64,
+        "Multi Producer Disruptor must have a size of minimum 64 slots."
+    );
+    let pipeline = Pipeline::new(size, event_factory, wait_strategy);
+    multi::MPBuilder::new(pipeline, Arc::new(MultiProducerBarrier::new(size)))
+}
+
+/// Configure the next managed consumer. Each setting is used once.
+pub trait ProcessorSettings<E, W: WaitStrategy>: Sized {
     #[doc(hidden)]
     fn shared(&mut self) -> &mut Shared<E, W>;
 
-    /// Pin processor thread on the core with `id` for the next added event handler.
-    /// Outputs an error on stderr if the thread could not be pinned.
+    /// Pin the next processor to an available CPU. Panics if the ID is
+    /// unavailable. Failure to set affinity on the worker is reported to stderr.
     fn pin_at_core(mut self, id: usize) -> Self {
-        self.shared().pin_at_core(id);
+        self.shared().affinity = Some(checked_core(id));
         self
     }
 
-    /// Set a name for the processor thread for the next added event handler.
+    /// Set the next processor thread's name.
     fn thread_name(mut self, name: &'static str) -> Self {
-        self.shared().thread_named(name);
+        self.shared().name = Some(name);
         self
     }
 }
 
-trait Builder<E, W, B>: ProcessorSettings<E, W>
-where
-    E: 'static + Send + Sync,
-    B: 'static + Barrier,
-    W: 'static + WaitStrategy,
-{
-    fn add_event_handler<EH>(&mut self, event_handler: EH)
-    where
-        EH: 'static + EventHandler<E>,
-    {
-        let barrier = self.dependent_barrier();
-        let notifier = self.shared().notifier.clone();
-        let (cursor, consumer) = start_processor(event_handler, self.shared(), barrier, notifier);
-        self.shared().add_consumer_and_cursor(consumer, cursor);
-    }
-
-    fn get_event_poller(&mut self) -> EventPoller<E, B, W::Notifier> {
-        let cursor = Arc::new(Cursor::new(-1)); // Initially, the consumer has not read slot 0 yet.
-        self.shared().add_cursor(Arc::clone(&cursor));
-        let notifier = self.shared().notifier.clone();
-
-        EventPoller::new(
-            Arc::clone(&self.shared().ring_buffer),
-            Arc::clone(&self.dependent_barrier()),
-            Arc::clone(&self.shared().shutdown_at_sequence),
-            cursor,
-            notifier,
-        )
-    }
-
-    fn add_event_handler_with_state<EH, S, IS>(&mut self, event_handler: EH, initialize_state: IS)
-    where
-        EH: 'static + EventHandlerWithState<E, S>,
-        IS: 'static + Send + FnOnce() -> S,
-    {
-        let barrier = self.dependent_barrier();
-        let notifier = self.shared().notifier.clone();
-        let (cursor, consumer) = start_processor_with_state(
-            event_handler,
-            self.shared(),
-            barrier,
-            initialize_state,
-            notifier,
-        );
-        self.shared().add_consumer_and_cursor(consumer, cursor);
-    }
-
-    fn dependent_barrier(&self) -> Arc<B>;
-}
-
+// Public callers can swap two Shared values through ProcessorSettings.
+// Keep the ring, cursors, and notification state in the private pipeline.
 #[doc(hidden)]
-pub struct Shared<E, W>
-where
-    W: crate::wait_strategies::WaitStrategy,
-{
-    pub(crate) shutdown_at_sequence: Arc<CachePadded<AtomicI64>>,
-    pub(crate) ring_buffer: Arc<RingBuffer<E>>,
-    pub(crate) consumers: Vec<Consumer>,
-    current_consumer_cursors: Option<Vec<Arc<Cursor>>>,
-    pub(crate) notifier: W::Notifier,
-    pub(crate) wait_strategy: W,
-    pub(crate) thread_context: ThreadContext,
+pub struct Shared<E, W: WaitStrategy> {
+    affinity: Option<CoreId>,
+    name: Option<&'static str>,
+    marker: PhantomData<(Arc<RingBuffer<E>>, W, W::Notifier)>,
 }
 
-impl<E, W> Shared<E, W>
-where
-    W: crate::wait_strategies::WaitStrategy,
-{
-    fn new<F>(size: usize, event_factory: F, wait_strategy: W) -> Self
-    where
-        F: FnMut() -> E,
-    {
-        let notifier = wait_strategy.notifier();
-        let ring_buffer = Arc::new(RingBuffer::new(size, event_factory));
-        let shutdown_at_sequence = Arc::new(CachePadded::new(AtomicI64::new(NONE)));
-        let current_consumer_cursors = Some(vec![]);
+struct Pipeline<E, W: WaitStrategy> {
+    ring: Arc<RingBuffer<E>>,
+    consumers: Consumers<W::Notifier>,
+    cursors: Vec<Arc<Cursor>>,
+    strategy: W,
+    settings: Shared<E, W>,
+    unnamed: usize,
+}
 
+impl<E: Send + Sync + 'static, W: WaitStrategy> Pipeline<E, W> {
+    fn new(size: usize, factory: impl FnMut() -> E, strategy: W) -> Self {
         Self {
-            ring_buffer,
-            notifier,
-            wait_strategy,
-            shutdown_at_sequence,
-            current_consumer_cursors,
-            consumers: vec![],
-            thread_context: ThreadContext::default(),
+            ring: Arc::new(RingBuffer::new(size, factory)),
+            consumers: Consumers::new(strategy.notifier()),
+            cursors: Vec::new(),
+            strategy,
+            settings: Shared {
+                affinity: None,
+                name: None,
+                marker: PhantomData,
+            },
+            unnamed: 0,
         }
     }
 
-    fn add_consumer_and_cursor(&mut self, consumer: Consumer, cursor: Arc<Cursor>) {
-        self.consumers.push(consumer);
-        self.add_cursor(cursor);
+    fn add_handler<B: Barrier + 'static, S>(
+        &mut self,
+        barrier: Arc<B>,
+        handler: impl EventHandlerWithState<E, S> + 'static,
+        initialize: impl FnOnce() -> S + Send + 'static,
+    ) {
+        let processor = Processor {
+            ring: self.ring.clone(),
+            barrier,
+            strategy: self.strategy.clone(),
+            affinity: self.settings.affinity.take(),
+            name: self
+                .settings
+                .name
+                .take()
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    self.unnamed += 1;
+                    format!("processor-{}", self.unnamed)
+                }),
+        };
+        self.cursors
+            .push(processor.start(&mut self.consumers, handler, initialize));
     }
 
-    fn add_cursor(&mut self, cursor: Arc<Cursor>) {
-        self.current_consumer_cursors.as_mut().unwrap().push(cursor);
+    fn add_poller<B>(&mut self, barrier: Arc<B>) -> EventPoller<E, B, W::Notifier> {
+        let cursor = Arc::new(Cursor::new());
+        self.cursors.push(cursor.clone());
+        EventPoller {
+            ring_buffer: self.ring.clone(),
+            dependent_barrier: barrier,
+            shutdown_at_sequence: self.consumers.shutdown.clone(),
+            cursor,
+            notifier: self.consumers.notifier.clone(),
+        }
     }
 
-    fn pin_at_core(&mut self, id: usize) {
-        cpu_has_core_else_panic(id);
-        self.thread_context.affinity = Some(CoreId { id });
+    fn single(&mut self) -> SingleConsumerBarrier {
+        SingleConsumerBarrier(self.cursors.pop().expect("single consumer stage"))
     }
 
-    fn thread_named(&mut self, name: &'static str) {
-        self.thread_context.name = Some(name.to_owned());
+    fn multiple(&mut self) -> MultiConsumerBarrier {
+        MultiConsumerBarrier(std::mem::take(&mut self.cursors))
     }
 }
 
-#[derive(Default)]
-pub(crate) struct ThreadContext {
-    affinity: Option<CoreId>,
-    name: Option<String>,
-    id: usize,
+type Gates<W, const N: usize> = [GatedSequence<<W as WaitStrategy>::Notifier>; N];
+type Poller<E, B, W> = EventPoller<E, B, <W as WaitStrategy>::Notifier>;
+
+// Emit the same inherent API for each transition, preserving the two nominal
+// builder types and the concrete barrier types used in downstream signatures.
+macro_rules! add_consumer {
+    ($builder:ident, $from:ty => $to:ty) => {
+        impl<E: Send + Sync + 'static, W: WaitStrategy, B: Barrier + 'static>
+            $builder<$from, E, W, B>
+        {
+            /// Add a poller driven by the caller.
+            pub fn event_poller(mut self) -> (Poller<E, B, W>, $builder<$to, E, W, B>) {
+                let poller = self.pipeline.add_poller(self.dependent.clone());
+                (poller, self.next())
+            }
+
+            /// Start a managed consumer in this stage.
+            ///
+            /// A panic that escapes the handler [aborts the entire ring](crate#managed-handler-panics).
+            pub fn handle_events_with<H: EventHandler<E> + 'static>(
+                self,
+                handler: H,
+            ) -> $builder<$to, E, W, B> {
+                self.handle_events_and_state_with(
+                    |handler: &mut H, event: &E, sequence, end| {
+                        handler.on_event(event, sequence, end)
+                    },
+                    move || handler,
+                )
+            }
+
+            /// Initialize state on the worker thread, allowing [thread-local state](EventHandlerWithState)
+            /// that does not implement `Send`.
+            ///
+            /// A panic that escapes the initializer or handler
+            /// [aborts the entire ring](crate#managed-handler-panics).
+            pub fn handle_events_and_state_with<H, S, F>(
+                mut self,
+                handler: H,
+                initialize: F,
+            ) -> $builder<$to, E, W, B>
+            where
+                H: EventHandlerWithState<E, S> + 'static,
+                F: FnOnce() -> S + Send + 'static,
+            {
+                self.pipeline
+                    .add_handler(self.dependent.clone(), handler, initialize);
+                self.next()
+            }
+        }
+    };
 }
 
-impl ThreadContext {
-    pub(crate) fn name(&mut self) -> String {
-        self.name
-            .take()
-            .or_else(|| {
-                self.id += 1;
-                Some(format!("processor-{}", self.id))
-            })
-            .unwrap()
-    }
+macro_rules! gated_stage {
+    ($builder:ident, $state:ty) => {
+        impl<E: Send + Sync + 'static, W: WaitStrategy, B: Barrier + 'static>
+            $builder<$state, E, W, B>
+        {
+            /// Start a stage that also waits for each gate created by [`new_gates`](Self::new_gates).
+            pub fn and_then_with_dependents(
+                mut self,
+                gates: &[GatedSequence<W::Notifier>],
+            ) -> $builder<NC, E, W, MultiConsumerDependentsBarrier> {
+                let consumers = self.pipeline.multiple();
+                self.after(MultiConsumerDependentsBarrier {
+                    consumers,
+                    gates: gates.iter().map(|gate| gate.inner.clone()).collect(),
+                })
+            }
+        }
+    };
+}
 
-    pub(crate) fn affinity(&mut self) -> Option<CoreId> {
-        self.affinity.take()
-    }
+macro_rules! complete_stage {
+    ($builder:ident, $producer:ident, $state:ty, $barrier:ty, $take:ident) => {
+        impl<E: Send + Sync + 'static, W: WaitStrategy, B: Barrier + 'static>
+            $builder<$state, E, W, B>
+        {
+            /// Start a stage that waits for every consumer in the current stage.
+            pub fn and_then(mut self) -> $builder<NC, E, W, $barrier> {
+                let barrier = self.pipeline.$take();
+                self.after(barrier)
+            }
+
+            /// Finish the consumer graph and return a publisher.
+            pub fn build(mut self) -> $producer<E, $barrier, W> {
+                $producer::new(ProducerState {
+                    consumer_barrier: self.pipeline.$take(),
+                    ring: self.pipeline.ring,
+                    barrier: self.publisher,
+                    consumers: self.pipeline.consumers,
+                })
+            }
+        }
+    };
+}
+
+macro_rules! builder {
+    ($builder:ident, $producer:ident, $barrier:ty) => {
+        /// Configures one stage of the consumer graph.
+        pub struct $builder<State, E, W: WaitStrategy, B> {
+            state: PhantomData<State>,
+            pipeline: Pipeline<E, W>,
+            publisher: Arc<$barrier>,
+            dependent: Arc<B>,
+        }
+
+        impl<S, E, W: WaitStrategy, B> ProcessorSettings<E, W> for $builder<S, E, W, B> {
+            fn shared(&mut self) -> &mut Shared<E, W> {
+                &mut self.pipeline.settings
+            }
+        }
+
+        impl<E, W: WaitStrategy> $builder<NC, E, W, $barrier> {
+            pub(super) fn new(pipeline: Pipeline<E, W>, publisher: Arc<$barrier>) -> Self {
+                Self { state: PhantomData, pipeline, dependent: publisher.clone(), publisher }
+            }
+        }
+
+        impl<S, E: Send + Sync + 'static, W: WaitStrategy, B: Barrier + 'static> $builder<S, E, W, B> {
+            /// Create external gates tied to this ring's wakeup notifier.
+            /// Pass these gates to `and_then_with_dependents` on the same builder.
+            pub fn new_gates<const N: usize>(self) -> (Self, Gates<W, N>) {
+                let gates = std::array::from_fn(|_| GatedSequence::new(self.pipeline.consumers.notifier.clone()));
+                (self, gates)
+            }
+
+            fn next<T>(self) -> $builder<T, E, W, B> {
+                $builder { state: PhantomData, pipeline: self.pipeline, publisher: self.publisher, dependent: self.dependent }
+            }
+
+            fn after<D>(self, barrier: D) -> $builder<NC, E, W, D> {
+                $builder { state: PhantomData, pipeline: self.pipeline, publisher: self.publisher, dependent: Arc::new(barrier) }
+            }
+        }
+
+        add_consumer!($builder, NC => SC);
+        add_consumer!($builder, SC => MC);
+        add_consumer!($builder, MC => MC);
+        complete_stage!($builder, $producer, SC, SingleConsumerBarrier, single);
+        complete_stage!($builder, $producer, MC, MultiConsumerBarrier, multiple);
+        gated_stage!($builder, MC);
+    };
+}
+
+/// Builder returned by [`build_single_producer`].
+pub mod single {
+    use super::*;
+    builder!(SPBuilder, SingleProducer, SingleProducerBarrier);
+    gated_stage!(SPBuilder, SC);
+}
+
+/// Builder returned by [`build_multi_producer`].
+pub mod multi {
+    use super::*;
+    builder!(MPBuilder, MultiProducer, MultiProducerBarrier);
 }

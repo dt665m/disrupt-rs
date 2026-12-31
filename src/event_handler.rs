@@ -1,11 +1,15 @@
 use crate::Sequence;
 
-/// Trait for processing events on consumer threads.
-///
-/// This is used by `handle_events_with` so handlers can be either closures or dedicated structs,
-/// without introducing dynamic dispatch.
+/// Processes events on a consumer thread. Any compatible `FnMut` closure is a handler.
 pub trait EventHandler<E>: Send {
-    /// Called for each published event.
+    /// Called for each published event. `end_of_batch` marks the end of the
+    /// contiguous range this consumer observed. It may combine publications.
+    /// A waiter or an upstream dependency can also shorten that range.
+    /// If you filter events, flush buffered work even when the last event
+    /// is filtered out.
+    ///
+    /// Handle recoverable errors here. A panic that escapes this method on
+    /// a managed worker [aborts the entire ring](crate#managed-handler-panics).
     fn on_event(&mut self, event: &E, sequence: Sequence, end_of_batch: bool);
 }
 
@@ -60,56 +64,33 @@ where
     }
 }
 
-/// Trait for processing events with a separate mutable state value.
+/// Processes events with state initialized on the consumer thread.
 ///
-/// This is used by `handle_events_and_state_with` so handlers can be closures or dedicated structs,
-/// without introducing dynamic dispatch.
+/// The handler and initializer cross threads and must be `Send`. The state stays on
+/// the consumer thread, so it can contain a type such as [`Rc`](std::rc::Rc).
 ///
-/// # Why a separate state value?
+/// ```
+/// use disrupt_rs::{BusySpin, Producer, build_single_producer};
+/// use std::{cell::Cell, rc::Rc};
 ///
-/// Consumer threads are started with `std::thread::spawn`, which requires that anything moved into
-/// the spawned thread is `Send`. That means the *handler* must be `Send`.
-///
-/// However, sometimes you want per-consumer state that is *thread-scoped* and therefore does not
-/// need to be `Send` (for example, `Rc`, `RefCell`, or other single-threaded arenas/allocators).
-/// You cannot store such a `!Send` value inside the handler struct itself, because then the handler
-/// becomes `!Send` and cannot be moved into the consumer thread.
-///
-/// `handle_events_and_state_with` takes an `initialize_state` closure (which *is* `Send`) and calls
-/// it **inside** the consumer thread after it starts, so the produced state can safely be `!Send`
-/// as long as it never leaves that thread.
-///
-/// ## Example: `Rc<RefCell<_>>` state
-/// ```no_run
-/// use std::{cell::RefCell, rc::Rc};
-///
-/// use disrupt_rs::{build_single_producer, BusySpin, Producer, Sequence};
-///
-/// #[derive(Default)]
-/// struct State {
-///     // `Rc` is `!Send`, so `State` is `!Send` too.
-///     counter: Rc<RefCell<u64>>,
-/// }
-///
-/// #[derive(Default)]
-/// struct Event {
-///     value: u64,
-/// }
-///
-/// let mut producer = build_single_producer(64, Event::default, BusySpin)
+/// let mut producer = build_single_producer(8, u64::default, BusySpin)
 ///     .handle_events_and_state_with(
-///         |state: &mut State, _event: &Event, _seq: Sequence, _end: bool| {
-///             *state.counter.borrow_mut() += 1;
+///         |sum: &mut Rc<Cell<u64>>, amount: &u64, _, _| {
+///             sum.set(sum.get() + amount);
+///             println!("running total = {}", sum.get());
 ///         },
-///         State::default, // constructed inside the consumer thread
+///         Rc::default,
 ///     )
 ///     .build();
 ///
-/// producer.publish(|e| e.value = 123);
-/// drop(producer);
+/// producer.publish(|amount| *amount = 7);
+/// producer.publish(|amount| *amount = 5);
 /// ```
 pub trait EventHandlerWithState<E, S>: Send {
     /// Called for each published event with mutable access to the state.
+    ///
+    /// Handle recoverable errors here. A panic that escapes this method on
+    /// a managed worker [aborts the entire ring](crate#managed-handler-panics).
     fn on_event(&mut self, state: &mut S, event: &E, sequence: Sequence, end_of_batch: bool);
 }
 

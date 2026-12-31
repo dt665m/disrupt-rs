@@ -1,14 +1,25 @@
 use crate::Sequence;
 
-/// Indicates no sequence number has been claimed (yet).
-pub const NONE: Sequence = -1;
+pub(crate) const NONE: Sequence = -1;
 
-#[doc(hidden)]
+/// A source of contiguous event or consumer progress.
 pub trait Barrier: Send + Sync {
-    /// Gets the sequence number of the barrier with relaxed memory ordering.
-    /// `prev` must be the last sequence returned from this barrier.
+    /// Returns the highest contiguous sequence available starting at `requested`,
+    /// or a lower value if that sequence is unavailable.
+    /// Waiters must pass the next sequence due to their consumer. A multi-producer
+    /// ring marks the start of each batch and any suffix left by a limited read.
+    /// An arbitrary position inside a batch may have no marker.
     ///
-    /// Note, to establish proper happens-before relationships (and thus proper synchronization),
-    /// the caller must issue a [`std::sync::atomic::fence`] with [`Ordering::Acquire`].
-    fn get_after(&self, prev: Sequence) -> Sequence;
+    /// All barriers installed by the builders acquire the observed progress.
+    /// Callers of an external barrier using relaxed loads must issue an
+    /// [acquire fence](std::sync::atomic::fence) before accessing the events.
+    fn get_after(&self, requested: Sequence) -> Sequence;
+
+    /// As [`get_after`](Self::get_after), capped at the inclusive `limit`.
+    /// When consuming a prefix, use this method so a multi-producer ring can
+    /// mark where the next read should resume.
+    #[inline]
+    fn get_after_up_to(&self, requested: Sequence, limit: Sequence) -> Sequence {
+        self.get_after(requested).min(limit)
+    }
 }

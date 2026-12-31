@@ -1,405 +1,263 @@
+use super::{ABORTED, Shutdown, stopped, wait_for_published};
 use crate::{
+    Sequence,
     barrier::Barrier,
     cursor::Cursor,
-    ringbuffer::RingBuffer,
-    wait_strategies::{WaitOutcome, Waiter, WakeupNotifier},
-    Sequence,
+    ringbuffer::{RingBuffer, Slots},
+    wait_strategies::{NoopWakeupNotifier, WaitOutcome, Waiter, WakeupNotifier},
 };
-use crossbeam_utils::CachePadded;
-use std::sync::{
-    atomic::{fence, AtomicI64, Ordering},
-    Arc,
-};
+use std::sync::{Arc, atomic::Ordering};
 use thiserror::Error;
 
-/// Represents an EventPoller that can be used to poll events from the ring buffer.
-/// Use the EventPoller when you want to control your own thread
-/// (instead of letting the Disruptor manage it).
-/// The EventPoller supports batch reading and can be used to process events in a loop.
+/// Read published events on a caller-managed thread.
 ///
-/// When the [`EventGuard`] is dropped, it advances the consumer cursor and wakes any
-/// downstream consumers that may be blocked (when using blocking wait strategies).
+/// Each successful poll borrows the poller until its [guard](EventGuard) drops.
+/// Dropping the guard acknowledges the entire range, including unread events.
+/// Use [`poll_take`](Self::poll_take) to limit that range.
+/// If a fatal error prevents downstream consumers from draining, call
+/// [`abort`](Self::abort) before leaving the polling loop.
 ///
 /// ```
-///# use disrupt_rs::*;
-///#
-///# #[derive(Debug)]
-///# struct Event {
-///#     price: f64
-///# }
-///# let factory = || Event { price: 0.0 };
-///# let builder = build_single_producer(8, factory, BusySpin);
-///# let (mut event_poller, builder) = builder.event_poller();
-///# let mut producer = builder.build();
-///# producer.publish(|e| { e.price = 42.0; });
-///# drop(producer);
-/// loop {
-///     // 1. Either poll all available events:
-///     match event_poller.poll() {
-///         Ok(mut events) => {
-///             // Batch process events if efficient in your use case.
-///             let batch_size = (&mut events).len();
-///             // The guard named `events` is an `Iterator` so you can read events by iterating.
-///             for (sequence, event) in &mut events {
-///                 println!("Processing event: {:?}", event);
-///                 let _ = sequence;
-///             }
-///         },// When the guard (here named `events`) goes out of scope,
-///           // it signals to the Disruptor that reading is done.
-///         Err(Polling::NoEvents) => { /* Do other work or try again. */ },
-///         Err(Polling::Shutdown) => { break; }, // Exit the loop if the Disruptor is shut down.
-///     }
-///     // 2. Or limit the number of events per poll:
-///     match event_poller.poll_take(64) {
-///         Ok(mut events) => {
-///             // Process events same as above but yielding at most 64 events.
-///             for (sequence, event) in &mut events {
-///                 println!("Processing event: {:?}", event);
-///                 let _ = sequence;
-///             }
-///         },
-///         Err(Polling::NoEvents) => {},
-///         Err(Polling::Shutdown) => { break; },
-///     }
-/// }
+/// use disrupt_rs::{build_single_producer, BusySpin, Polling, Producer};
+///
+/// let (mut poller, builder) = build_single_producer(8, || 0, BusySpin).event_poller();
+/// let mut producer = builder.build();
+/// producer.publish(|e| *e = 42);
+/// drop(producer);
+///
+/// let mut events = poller.poll().unwrap();
+/// assert_eq!(events.next(), Some((0, &42)));
+/// drop(events);
+/// assert_eq!(poller.poll().err(), Some(Polling::Shutdown));
 /// ```
-pub struct EventPoller<E, B, N: WakeupNotifier = crate::wait_strategies::NoopWakeupNotifier> {
-    ring_buffer: Arc<RingBuffer<E>>,
-    dependent_barrier: Arc<B>,
-    shutdown_at_sequence: Arc<CachePadded<AtomicI64>>,
-    cursor: Arc<Cursor>,
-    notifier: N,
+pub struct EventPoller<E, B, N: WakeupNotifier = NoopWakeupNotifier> {
+    pub(crate) ring_buffer: Arc<RingBuffer<E>>,
+    pub(crate) dependent_barrier: Arc<B>,
+    pub(crate) shutdown_at_sequence: Arc<Shutdown>,
+    pub(crate) cursor: Arc<Cursor>,
+    pub(crate) notifier: N,
 }
 
-/// Error types that can occur if polling is unsuccessful.
+/// Result of a poll that returned no guard.
 #[derive(Debug, Error, PartialEq)]
 pub enum Polling {
-    /// Indicates that there are no events available to process.
+    /// No events are available yet.
     #[error("No available events.")]
     NoEvents,
-    /// Indicates that the Disruptor has been shut down.
+    /// This poller reached its stop sequence or processing was aborted.
     #[error("Disruptor is shut down.")]
     Shutdown,
 }
 
-/// Guards the available events that can be processed when using the EventPoller API.
-/// It can be used as an iterator to read the published events and the dropping of the `EventGuard`
-/// will signal to the `Disruptor` that the reading is completed. This will allow other consumers or
-/// producers to advance.
+/// A batch of published events. Iterate over `&mut guard` or call
+/// [`iter`](Self::iter) for iterator adapters. Dropping the guard releases
+/// the full batch, including unread events, and wakes downstream consumers.
 ///
-/// On drop, the guard advances the consumer cursor and wakes any downstream consumers
-/// that may be blocked on this poller's progress.
-pub struct EventGuard<'p, E, B, N: WakeupNotifier = crate::wait_strategies::NoopWakeupNotifier> {
+/// References borrow the guard for as long as they are used, so the guard
+/// cannot be replaced to release the original slots early.
+///
+/// ```compile_fail
+/// fn read<B>(mut guard: disrupt_rs::EventGuard<'_, u64, B>) {
+///     let (_, event) = guard.iter().next().unwrap();
+///     drop(guard);
+///     println!("{event}");
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use disrupt_rs::EventGuard;
+///
+/// fn replace<'p, B>(mut a: EventGuard<'p, u64, B>, mut b: EventGuard<'p, u64, B>) {
+///     let mut reader = &mut a;
+///     let (_, value) = reader.next().unwrap();
+///     std::mem::swap(reader, &mut b);
+///     drop(b);
+///     println!("{value}");
+/// }
+/// ```
+pub struct EventGuard<'p, E, B, N: WakeupNotifier = NoopWakeupNotifier> {
     parent: &'p mut EventPoller<E, B, N>,
     sequence: Sequence,
     available: Sequence,
 }
 
 impl<E, B, N: WakeupNotifier> EventGuard<'_, E, B, N> {
-    /// Returns the number of events available to read.
-    ///
-    /// This is identical to the `ExactSizeIterator::len` implementation, but provided as an
-    /// inherent method so callers don't need to pass `&mut` purely to compute length.
-    pub fn len(&self) -> usize {
-        if self.sequence > self.available {
-            0
-        } else {
-            (self.available - self.sequence + 1) as usize
+    /// Iterate over the remaining events, advancing this guard as they are read.
+    #[inline]
+    pub fn iter(&mut self) -> EventIter<'_, E> {
+        EventIter {
+            slots: self.parent.ring_buffer.slots(),
+            sequence: &mut self.sequence,
+            available: self.available,
         }
     }
 
-    /// Returns true if no events are available to read.
+    /// Read one event. Use [`iter`](Self::iter) to hold several events at once.
+    #[inline]
+    #[allow(
+        clippy::should_implement_trait,
+        reason = "Each event borrows the guard for this call."
+    )]
+    pub fn next(&mut self) -> Option<(Sequence, &E)> {
+        self.iter().next()
+    }
+
+    /// Number of events remaining in this batch.
+    pub fn len(&self) -> usize {
+        (self.available + 1 - self.sequence) as usize
+    }
+
+    /// Whether the batch has been exhausted.
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.sequence > self.available
     }
 }
 
-/// The Iterator is implemented for the `&mut EventGuard` to bind the returned
-/// events' lifetime to the lifetime (`'g`) of the `EventGuard`.
-/// (And not the lifetime of the `EventPoller`. The latter would be catastrophic because a client
-/// could hold on to a reference to a en Event after the drop method was run for the
-/// `EventGuard` and a publisher could write to the immutable reference - UB.)
-impl<'g, E, B, N: WakeupNotifier> Iterator for &'g mut EventGuard<'_, E, B, N> {
+/// The unread part of a borrowed [`EventGuard`].
+pub struct EventIter<'g, E> {
+    slots: Slots<'g, E>,
+    sequence: &'g mut Sequence,
+    available: Sequence,
+}
+
+// Iterator::next borrows its receiver only for the call. Implementing Iterator
+// on &mut EventGuard would let a caller swap out the guard through that same
+// reference and drop it while still using an event.
+impl<'g, E, B, N: WakeupNotifier> IntoIterator for &'g mut EventGuard<'_, E, B, N> {
+    type Item = (Sequence, &'g E);
+    type IntoIter = EventIter<'g, E>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<'g, E> Iterator for EventIter<'g, E> {
     type Item = (Sequence, &'g E);
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        if self.sequence > self.available {
+        let sequence = *self.sequence;
+        if sequence > self.available {
             return None;
         }
+        *self.sequence += 1;
+        // SAFETY: The acquired window stays borrowed until all returned
+        // references expire. Only the guard can release its cursor.
+        Some((sequence, unsafe { &*self.slots.get(sequence) }))
+    }
 
-        let sequence = self.sequence;
-        // SAFETY: The Guard is authorized to read up to and including `available` sequence.
-        let event_ptr = unsafe { self.parent.ring_buffer.get(sequence).as_ptr() };
-        let event = unsafe { &*event_ptr };
-        self.sequence += 1;
-        Some((sequence, event))
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = (self.available + 1 - *self.sequence) as usize;
+        (len, Some(len))
     }
 }
 
-impl<E, B, N: WakeupNotifier> ExactSizeIterator for &mut EventGuard<'_, E, B, N> {
-    /// Returns the number of events available to read.
-    fn len(&self) -> usize {
-        (**self).len()
-    }
-}
+impl<E> ExactSizeIterator for EventIter<'_, E> {}
+impl<E> std::iter::FusedIterator for EventIter<'_, E> {}
 
 impl<E, B, N: WakeupNotifier> Drop for EventGuard<'_, E, B, N> {
     fn drop(&mut self) {
-        // Signal to producers or later consumers that we're done processing `available` sequence.
-        // Note, not all events in the range have to have been read.
-        // (I.e. client code can skip reading any number events.)
         self.parent.cursor.store(self.available);
-        // Wake any blocking waiters that might be gated on this consumer's progress.
-        self.parent.notifier.wake();
+        super::wake_on_drop(&self.parent.notifier);
     }
 }
 
-impl<E, B, N> EventPoller<E, B, N>
-where
-    B: Barrier,
-    N: WakeupNotifier,
-{
-    pub(crate) fn new(
-        ring_buffer: Arc<RingBuffer<E>>,
-        dependent_barrier: Arc<B>,
-        shutdown_at_sequence: Arc<CachePadded<AtomicI64>>,
-        cursor: Arc<Cursor>,
-        notifier: N,
-    ) -> Self {
-        Self {
-            ring_buffer,
-            dependent_barrier,
-            shutdown_at_sequence,
-            cursor,
-            notifier,
-        }
+impl<E, B: Barrier, N: WakeupNotifier> EventPoller<E, B, N> {
+    /// Abort the entire ring and wake its waiters without waiting for a drain.
+    ///
+    /// Use this when a poller can no longer make progress, even if the last
+    /// producer is already waiting for consumers to finish. Repeated calls
+    /// are harmless. Dropping a poller alone does not abort the ring.
+    ///
+    /// Abort does not advance any cursor or gate. Consumers may finish work
+    /// already in progress. Pollers return [`Polling::Shutdown`] when they
+    /// observe the abort.
+    ///
+    /// **Producers already waiting for space panic when they observe the abort.**
+    /// Further nonempty publishes also panic, including `try_` calls. Signal
+    /// the application to stop submitting work before aborting the ring.
+    ///
+    /// For a write-ahead log, gate downstream handlers on the last committed
+    /// sequence. On failure, drop the [`EventGuard`], leave the gate in place,
+    /// call `abort` and return the original error. The gate is essential because
+    /// dropping the guard releases the batch even when the write failed.
+    pub fn abort(&self) {
+        // ABORTED takes precedence over both a normal drain and a failed claim.
+        self.shutdown_at_sequence.store(ABORTED, Ordering::Relaxed);
+        self.notifier.wake();
     }
 
-    /// Polls the ring buffer and returns an [`EventGuard`] if any events are available.
-    /// The guard can be used like an iterator and yields all available events at the time of polling.
-    /// Dropping the guard will signal to the Disruptor that the events have been processed.
+    /// Poll all available events without blocking.
     ///
-    /// This method does not block; it will return immediately.
-    ///
-    /// This method is equivalent to calling [`EventPoller::poll_take`] with `u64::MAX` as the limit.
-    ///
-    /// # Errors
-    ///
-    /// This method returns an error if:
-    /// 1. No events are available: [`Polling::NoEvents`]
-    /// 2. The Disruptor is shut down: [`Polling::Shutdown`]
-    ///
-    /// # Examples
-    ///
-    /// ```
-    ///# use disrupt_rs::*;
-    ///#
-    ///# #[derive(Debug)]
-    ///# struct Event {
-    ///#     price: f64
-    ///# }
-    ///# let factory = || Event { price: 0.0 };
-    ///# let builder = build_single_producer(8, factory, BusySpin);
-    ///# let (mut event_poller, builder) = builder.event_poller();
-    ///# let mut producer = builder.build();
-    ///# producer.publish(|e| { e.price = 42.0; });
-    ///# drop(producer);
-    /// match event_poller.poll() {
-    ///     Ok(mut events) => {
-    ///         for (sequence, event) in &mut events {
-    ///             let _ = sequence;
-    ///             let _ = event;
-    ///         }
-    ///     },
-    ///     Err(Polling::NoEvents) => { /* ... */ },
-    ///     Err(Polling::Shutdown) => { /* ... */ },
-    /// };
-    /// ```
+    /// Returns [`Polling::NoEvents`] while waiting for publication or an upstream
+    /// dependency, and [`Polling::Shutdown`] after draining a closed ring or
+    /// when processing has been aborted.
     pub fn poll(&mut self) -> Result<EventGuard<'_, E, B, N>, Polling> {
         self.poll_take(u64::MAX)
     }
 
-    /// Polls for available events, yielding at most `limit` events.
-    ///
-    /// This method behaves like [`EventPoller::poll`], but caps the number of events yielded by the returned
-    /// [`EventGuard`]. Fewer events may be yielded if less are available at the time of polling.
-    ///
-    /// Note: A `limit` of zero returns an [`EventGuard`] that yields no events (and not a [Polling::NoEvents] error).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    ///# use disrupt_rs::*;
-    ///#
-    ///# #[derive(Debug)]
-    ///# struct Event {
-    ///#     price: f64
-    ///# }
-    ///# let factory = || Event { price: 0.0 };
-    ///# let builder = build_single_producer(8, factory, BusySpin);
-    ///# let (mut event_poller, builder) = builder.event_poller();
-    ///# let mut producer = builder.build();
-    ///# producer.publish(|e| { e.price = 42.0; });
-    ///# drop(producer);
-    /// match event_poller.poll_take(64) {
-    ///     Ok(mut events) => {
-    ///         // Process events same as above but yielding at most 64 events.
-    ///         for (sequence, event) in &mut events {
-    ///             let _ = sequence;
-    ///             let _ = event;
-    ///         }
-    ///     },
-    ///     Err(Polling::NoEvents) => { /* ... */ },
-    ///     Err(Polling::Shutdown) => { /* ... */ },
-    /// };
-    /// ```
+    /// Poll at most `limit` events. If events are available, a zero limit
+    /// yields an empty guard without consuming any of them.
     pub fn poll_take(&mut self, limit: u64) -> Result<EventGuard<'_, E, B, N>, Polling> {
-        let cursor_at = self.cursor.relaxed_value();
-        let sequence = cursor_at + 1;
-
-        if sequence == self.shutdown_at_sequence.load(Ordering::Relaxed) {
+        let cursor = self.cursor.load();
+        let sequence = cursor + 1;
+        if stopped(&self.shutdown_at_sequence, sequence) {
             return Err(Polling::Shutdown);
         }
-
-        let available = self.dependent_barrier.get_after(sequence);
+        // Even a zero limit distinguishes an empty window from no publication.
+        let end = cursor.saturating_add_unsigned(limit);
+        let available = self
+            .dependent_barrier
+            .get_after_up_to(sequence, end.max(sequence));
         if available < sequence {
             return Err(Polling::NoEvents);
         }
-        fence(Ordering::Acquire);
-
-        let max_sequence = cursor_at.saturating_add_unsigned(limit);
-        let available = std::cmp::min(available, max_sequence);
-
         Ok(EventGuard {
             parent: self,
             sequence,
-            available,
+            available: available.min(end),
         })
     }
 
-    /// Wait for events using the provided [`Waiter`] and then return an [`EventGuard`].
+    /// Wait for events using a [`Waiter`]. A timeout returns [`Polling::NoEvents`].
     ///
-    /// This is useful when you want to drive an [`EventPoller`] from your own thread while still
-    /// reusing the library's wait strategies (e.g. [`BusySpin`](crate::BusySpin),
-    /// [`YieldingWaitStrategy`](crate::YieldingWaitStrategy)).
+    /// With a blocking strategy, create the waiter from the same strategy
+    /// instance used to build the ring so it receives that ring's notifications.
     ///
-    /// If the waiter returns [`WaitOutcome::Timeout`], this returns [`Polling::NoEvents`] so the
-    /// caller can do other work.
+    /// ```
+    /// use disrupt_rs::{build_single_producer, BlockingWaitStrategy, Polling, Producer};
+    /// use disrupt_rs::wait_strategies::WaitStrategy;
+    ///
+    /// let strategy = BlockingWaitStrategy::default();
+    /// let mut waiter = strategy.new_waiter();
+    /// let (mut poller, builder) = build_single_producer(8, || 0, strategy).event_poller();
+    /// let mut producer = builder.build();
+    /// producer.publish(|e| *e = 42);
+    /// drop(producer);
+    /// assert_eq!(poller.poll_wait(&mut waiter).unwrap().next(), Some((0, &42)));
+    /// assert_eq!(poller.poll_wait(&mut waiter).err(), Some(Polling::Shutdown));
+    /// ```
     pub fn poll_wait(
         &mut self,
         waiter: &mut impl Waiter,
     ) -> Result<EventGuard<'_, E, B, N>, Polling> {
-        let sequence = self.cursor.relaxed_value() + 1;
-
-        let available = match waiter.wait_for(
+        let sequence = self.cursor.load() + 1;
+        let available = match wait_for_published(
+            waiter,
             sequence,
-            self.dependent_barrier.as_ref(),
-            self.shutdown_at_sequence.as_ref(),
+            &*self.dependent_barrier,
+            &self.shutdown_at_sequence,
         ) {
             WaitOutcome::Available { upper } => upper,
             WaitOutcome::Shutdown => return Err(Polling::Shutdown),
             WaitOutcome::Timeout => return Err(Polling::NoEvents),
         };
-
         Ok(EventGuard {
             parent: self,
             sequence,
             available,
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::consumer::SingleConsumerBarrier;
-    use crate::ringbuffer::RingBuffer;
-    use crate::wait_strategies::{NoopWakeupNotifier, WaitStrategy};
-    use crate::Producer;
-
-    #[test]
-    fn poller_observes_manual_shutdown_without_producer_drop() {
-        #[derive(Debug)]
-        struct Event;
-
-        let ring_buffer = Arc::new(RingBuffer::new(2, || Event));
-        let cursor = Arc::new(Cursor::new(-1));
-        let shutdown = Arc::new(CachePadded::new(AtomicI64::new(-1)));
-        let barrier = Arc::new(SingleConsumerBarrier::new(Arc::clone(&cursor)));
-
-        let mut poller = EventPoller::new(
-            ring_buffer,
-            barrier,
-            Arc::clone(&shutdown),
-            Arc::clone(&cursor),
-            NoopWakeupNotifier,
-        );
-
-        // Signal shutdown as if producer had advanced to sequence 0.
-        shutdown.store(0, Ordering::Relaxed);
-        assert_eq!(poller.poll().err(), Some(Polling::Shutdown));
-    }
-
-    #[test]
-    fn poller_exits_on_shutdown_race() {
-        #[derive(Debug)]
-        struct Event;
-
-        let ring_buffer = Arc::new(RingBuffer::new(2, || Event));
-        let cursor = Arc::new(Cursor::new(-1));
-        let shutdown = Arc::new(CachePadded::new(AtomicI64::new(-1)));
-        let barrier = Arc::new(SingleConsumerBarrier::new(Arc::clone(&cursor)));
-
-        let mut poller = EventPoller::new(
-            ring_buffer,
-            barrier,
-            Arc::clone(&shutdown),
-            Arc::clone(&cursor),
-            NoopWakeupNotifier,
-        );
-
-        let shutdown_ref = shutdown.clone();
-        let handle = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            shutdown_ref.store(0, Ordering::Relaxed);
-        });
-
-        // Spin poll until shutdown is observed.
-        let mut saw_shutdown = false;
-        for _ in 0..10 {
-            if matches!(poller.poll(), Err(Polling::Shutdown)) {
-                saw_shutdown = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        handle.join().unwrap();
-        assert!(saw_shutdown, "poller should see shutdown promptly");
-    }
-
-    #[test]
-    fn poll_wait_can_drive_poller_with_library_waiter() {
-        #[derive(Debug)]
-        struct Event(i64);
-
-        let factory = || Event(0);
-        let builder = crate::build_single_producer(8, factory, crate::BusySpin);
-        let (mut poller, builder) = builder.event_poller();
-        let mut producer = builder.build();
-
-        producer.publish(|e| e.0 = 42);
-        drop(producer);
-
-        let mut waiter = crate::BusySpin.new_waiter();
-
-        let mut guard = poller
-            .poll_wait(&mut waiter)
-            .expect("should see published event");
-        let (_seq, got) = (&mut guard).next().unwrap();
-        let got = got.0;
-        assert_eq!(got, 42);
-        drop(guard);
-
-        assert_eq!(poller.poll_wait(&mut waiter).err(), Some(Polling::Shutdown));
     }
 }

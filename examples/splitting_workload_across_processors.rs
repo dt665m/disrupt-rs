@@ -1,47 +1,32 @@
-use disrupt_rs::*;
+use disrupt_rs::{BusySpin, Producer, Sequence, build_single_producer};
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
     Arc,
+    atomic::{AtomicU64, Ordering},
 };
 
-#[derive(Default)]
-struct Event {
-    value: u64,
-}
-
 fn main() {
-    let factory = Event::default;
+    let even = Arc::new(AtomicU64::new(0));
+    let odd = Arc::new(AtomicU64::new(0));
 
-    let handled_even = Arc::new(AtomicUsize::new(0));
-    let handled_odd = Arc::new(AtomicUsize::new(0));
-
-    let even_counter = handled_even.clone();
-    let processor0 = move |e: &Event, sequence: Sequence, _end_of_batch: bool| {
-        let _ = e.value;
-        if sequence % 2 == 0 {
-            even_counter.fetch_add(1, Ordering::Relaxed);
+    // Both processors see every event. The sequence assigns the work to one of them.
+    let partition = |parity: Sequence, sum: Arc<AtomicU64>| {
+        move |value: &u64, sequence: Sequence, _| {
+            if sequence % 2 == parity {
+                sum.fetch_add(*value, Ordering::Relaxed);
+            }
         }
     };
-
-    let odd_counter = handled_odd.clone();
-    let processor1 = move |e: &Event, sequence: Sequence, _end_of_batch: bool| {
-        let _ = e.value;
-        if sequence % 2 == 1 {
-            odd_counter.fetch_add(1, Ordering::Relaxed);
-        }
-    };
-
-    let mut producer = disrupt_rs::build_single_producer(256, factory, BusySpin)
-        .handle_events_with(processor0)
-        .handle_events_with(processor1)
+    let mut producer = build_single_producer(16, u64::default, BusySpin)
+        .handle_events_with(partition(0, Arc::clone(&even)))
+        .handle_events_with(partition(1, Arc::clone(&odd)))
         .build();
 
-    for i in 0..100u64 {
-        producer.publish(|e| e.value = i);
+    for value in 0..100 {
+        producer.publish(|slot| *slot = value);
     }
     drop(producer);
 
-    let even = handled_even.load(Ordering::Relaxed);
-    let odd = handled_odd.load(Ordering::Relaxed);
-    println!("handled_even={even} handled_odd={odd} total={}", even + odd);
+    let even = even.load(Ordering::Relaxed);
+    let odd = odd.load(Ordering::Relaxed);
+    println!("even sum = {even}, odd sum = {odd}, total = {}", even + odd);
 }

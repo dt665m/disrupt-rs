@@ -1,274 +1,218 @@
+mod burst;
+mod common;
+
+use burst::Publication;
 use criterion::{
-    criterion_group, criterion_main, measurement::WallTime, BenchmarkGroup, BenchmarkId, Criterion,
-    Throughput,
-};
-use crossbeam::channel::{
-    bounded,
-    TryRecvError::{Disconnected, Empty},
-    TrySendError::Full,
+    BenchmarkGroup, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main,
+    measurement::WallTime,
 };
 use crossbeam_utils::CachePadded;
-use disrupt_rs::{BusySpin, Producer};
+use disrupt_rs::{BusySpin, EventHandler, Producer, Sequence, build_multi_producer};
 use std::{
-    hint::black_box,
+    hint::spin_loop,
     sync::{
+        Arc,
         atomic::{
-            AtomicBool, AtomicI64,
+            AtomicU64,
             Ordering::{Acquire, Relaxed, Release},
         },
-        Arc,
     },
-    thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    thread,
 };
 
+const CAPACITY: usize = 256;
 const PRODUCERS: usize = 2;
-const DATA_STRUCTURE_SIZE: usize = 256;
-const BURST_SIZES: [u64; 3] = [1, 10, 100];
-const PAUSES_MS: [u64; 3] = [0, 1, 10];
 
-struct Event {
-    data: i64,
-}
-
-fn pause(millis: u64) {
-    if millis > 0 {
-        thread::sleep(Duration::from_millis(millis));
-    }
-}
-
-pub fn mpsc_benchmark(c: &mut Criterion) {
-    let mut group = c.benchmark_group("mpsc");
-    for burst_size in BURST_SIZES.into_iter() {
-        group.throughput(Throughput::Elements(burst_size * PRODUCERS as u64));
-
-        // Base: Benchmark overhead of measurement logic.
-        base(&mut group, burst_size as i64);
-
-        for pause_ms in PAUSES_MS.into_iter() {
-            let params = (burst_size as i64, pause_ms);
-            let param_description = format!("burst: {}, pause: {} ms", burst_size, pause_ms);
-
-            crossbeam(&mut group, params, &param_description);
-            disruptor(&mut group, params, &param_description);
-        }
-    }
-    group.finish();
-}
-
-/// Structure for managing all producer threads so they can produce a burst again and again in
-/// a benchmark after being released from a barrier. This is to avoid the overhead of creating
-/// new threads for each sample.
-struct BurstProducer {
-    start_barrier: Arc<CachePadded<AtomicBool>>,
-    stop: Arc<CachePadded<AtomicBool>>,
-    join_handle: Option<JoinHandle<()>>,
-}
-
-impl BurstProducer {
-    fn new<P>(mut produce_one_burst: P) -> Self
-    where
-        P: 'static + Send + FnMut(),
-    {
-        let start_barrier = Arc::new(CachePadded::new(AtomicBool::new(false)));
-        let stop = Arc::new(CachePadded::new(AtomicBool::new(false)));
-
-        let join_handle = {
-            let stop = Arc::clone(&stop);
-            let start_barrier = Arc::clone(&start_barrier);
-            thread::spawn(move || {
-                while !stop.load(Acquire) {
-                    // Busy spin with a check if we're done.
-                    while start_barrier
-                        .compare_exchange(true, false, Acquire, Relaxed)
-                        .is_err()
-                    {
-                        if stop.load(Acquire) {
-                            return;
-                        }
-                    }
-                    produce_one_burst();
-                }
-            })
-        };
-
-        Self {
-            start_barrier,
-            stop,
-            join_handle: Some(join_handle),
-        }
-    }
-
-    fn start(&self) {
-        self.start_barrier.store(true, Release);
-    }
-
-    fn stop(&mut self) {
-        self.stop.store(true, Release);
-        self.join_handle
-            .take()
-            .unwrap()
-            .join()
-            .expect("Should not panic.");
-    }
-}
-
-fn run_benchmark(
+fn run<const WRITERS: usize, const READERS: usize>(
     group: &mut BenchmarkGroup<WallTime>,
-    benchmark_id: BenchmarkId,
-    burst_size: Arc<AtomicI64>,
-    sink: Arc<AtomicI64>,
-    params: (i64, u64),
-    burst_producers: &[BurstProducer],
+    id: BenchmarkId,
+    completed: [&AtomicU64; READERS],
+    workers: [impl FnMut() + Send + 'static; WRITERS],
 ) {
-    group.bench_with_input(benchmark_id, &params, move |b, (size, pause_ms)| {
-        b.iter_custom(|iters| {
-            burst_size.store(*size, Release);
-            let count = black_box(*size * burst_producers.len() as i64);
-            pause(*pause_ms);
-            let start = Instant::now();
-            for _ in 0..iters {
-                sink.store(0, Relaxed);
-                burst_producers.iter().for_each(BurstProducer::start);
-                // Wait for all producers to finish publication.
-                while sink.load(Relaxed) != count {
-                    std::hint::spin_loop();
+    // All writers start together. No one starts the next round until every reader catches up.
+    let start = Arc::new(CachePadded::new(AtomicU64::new(0)));
+    let handles = workers.map(|mut publish| {
+        let start = Arc::clone(&start);
+        thread::spawn(move || {
+            let mut last = 0;
+            loop {
+                let generation = start.load(Acquire);
+                if generation == last {
+                    spin_loop();
+                } else if generation == u64::MAX {
+                    return;
+                } else {
+                    last = generation;
+                    publish();
                 }
             }
-            start.elapsed()
         })
     });
+
+    common::round_trip(group, id, completed, WRITERS as u64, |generation| {
+        start.store(generation, Release)
+    });
+    start.store(u64::MAX, Release);
+    for handle in handles {
+        handle.join().unwrap();
+    }
 }
 
-fn base(group: &mut BenchmarkGroup<WallTime>, size: i64) {
-    let sink = Arc::new(AtomicI64::new(0));
-    let benchmark_id = BenchmarkId::new("base", size);
-    let burst_size = Arc::new(AtomicI64::new(0));
-    let mut burst_producers = (0..PRODUCERS)
-        .into_iter()
-        .map(|_| {
-            let sink = Arc::clone(&sink);
-            let burst_size = Arc::clone(&burst_size);
-            BurstProducer::new(move || {
-                let burst_size = burst_size.load(Acquire);
-                for _ in 0..burst_size {
-                    sink.fetch_add(1, Release);
-                }
-            })
-        })
-        .collect::<Vec<BurstProducer>>();
+fn mpsc(c: &mut Criterion) {
+    let mut group = c.benchmark_group("mpsc");
 
-    run_benchmark(
-        group,
-        benchmark_id,
-        burst_size,
-        sink,
-        (size, 0),
-        &burst_producers,
+    let handoffs = Arc::new(AtomicU64::new(0));
+    let workers = std::array::from_fn::<_, PRODUCERS, _>(|_| {
+        let handoffs = Arc::clone(&handoffs);
+        move || {
+            handoffs.fetch_add(1, Relaxed);
+        }
+    });
+    run(
+        &mut group,
+        BenchmarkId::from_parameter("worker_handoff"),
+        [&handoffs],
+        workers,
     );
-    burst_producers.iter_mut().for_each(BurstProducer::stop);
+
+    let bursts = [1, 10, 100];
+    for size in bursts {
+        group.throughput(Throughput::Elements((size * PRODUCERS) as u64));
+
+        let (completed, receive) = common::receiver(size);
+        let (send, consumer) = burst::channel(CAPACITY, size, receive);
+        run(
+            &mut group,
+            BenchmarkId::new("crossbeam_send", size),
+            [&completed],
+            [send.clone(), send],
+        );
+        consumer.join().unwrap();
+    }
+
+    for (name, publication) in [
+        ("disruptor_publish", Publication::Individual),
+        ("disruptor_batch", Publication::Batch),
+    ] {
+        for size in bursts {
+            group.throughput(Throughput::Elements((size * PRODUCERS) as u64));
+            let (completed, mut receive) = common::receiver(size);
+            let producer = build_multi_producer(CAPACITY, || 0, BusySpin)
+                .handle_events_with(move |value: &usize, _, _| receive(*value))
+                .build();
+            let workers = [producer.clone(), producer]
+                .map(|mut producer| move || publication.send(&mut producer, size));
+            run(
+                &mut group,
+                BenchmarkId::new(name, size),
+                [&completed],
+                workers,
+            );
+        }
+    }
+
+    stream::<2>(&mut group);
+    stream::<4>(&mut group);
 }
 
-fn crossbeam(group: &mut BenchmarkGroup<WallTime>, params: (i64, u64), param_description: &str) {
-    // Use an AtomicI64 to count the number of events from the receiving thread.
-    let sink = Arc::new(AtomicI64::new(0));
-    let (s, r) = bounded::<Event>(DATA_STRUCTURE_SIZE);
-    let receiver = {
-        let sink = Arc::clone(&sink);
-        thread::spawn(move || loop {
-            match r.try_recv() {
-                Ok(event) => {
-                    black_box(event.data);
-                    sink.fetch_add(1, Relaxed);
-                }
-                Err(Empty) => continue,
-                Err(Disconnected) => break,
-            }
-        })
-    };
-    let benchmark_id = BenchmarkId::new("Crossbeam", &param_description);
-    let burst_size = Arc::new(AtomicI64::new(0));
-    let mut burst_producers = (0..PRODUCERS)
-        .into_iter()
-        .map(|_| {
-            let burst_size = Arc::clone(&burst_size);
-            let s = s.clone();
-            BurstProducer::new(move || {
-                let burst_size = burst_size.load(Acquire);
-                for data in 0..burst_size {
-                    let mut event = Event {
-                        data: black_box(data),
-                    };
-                    loop {
-                        match s.try_send(event) {
-                            Err(Full(e)) => event = e,
-                            _ => break,
-                        }
+fn stream<const WRITERS: usize>(group: &mut BenchmarkGroup<WallTime>) {
+    const PER_WRITER: usize = 65_536;
+    group.throughput(Throughput::Elements((WRITERS * PER_WRITER) as u64));
+    let (ack, receive) = ordered_reader::<WRITERS>(PER_WRITER);
+    let producer = build_multi_producer(4096, Default::default, BusySpin)
+        .handle_events_with(receive)
+        .build();
+    run(
+        group,
+        BenchmarkId::new("stream_writers", WRITERS),
+        [&ack],
+        ordered_workers::<WRITERS>(producer, PER_WRITER, Publication::Individual),
+    );
+}
+
+fn ordered_workers<const WRITERS: usize>(
+    producer: impl Producer<(u64, u64)> + Clone,
+    size: usize,
+    publication: Publication,
+) -> [impl FnMut(); WRITERS] {
+    std::array::from_fn(|writer| {
+        let mut producer = producer.clone();
+        let mut next = 1;
+        move || {
+            let mut write = |slot: &mut (u64, u64)| {
+                *slot = (writer as u64, next);
+                next += 1;
+            };
+            match publication {
+                Publication::Batch => producer.batch_publish(size, |slots| slots.for_each(write)),
+                Publication::Individual => {
+                    for _ in 0..size {
+                        producer.publish(&mut write);
                     }
                 }
-            })
-        })
-        .collect::<Vec<BurstProducer>>();
-    drop(s); // Original send channel not used.
-
-    run_benchmark(
-        group,
-        benchmark_id,
-        burst_size,
-        sink,
-        params,
-        &burst_producers,
-    );
-
-    burst_producers.iter_mut().for_each(BurstProducer::stop);
-    receiver.join().expect("Should not have panicked.");
+            }
+        }
+    })
 }
 
-fn disruptor(group: &mut BenchmarkGroup<WallTime>, params: (i64, u64), param_description: &str) {
-    let factory = || Event { data: 0 };
-    // Use an AtomicI64 to count number of received events.
-    let sink = Arc::new(AtomicI64::new(0));
-    let processor = {
-        let sink = Arc::clone(&sink);
-        move |event: &Event, _sequence: i64, _end_of_batch: bool| {
-            // Black box event to avoid dead code elimination.
-            black_box(event.data);
-            sink.fetch_add(1, Relaxed);
+fn ordered_reader<const WRITERS: usize>(
+    size: usize,
+) -> (Arc<CachePadded<AtomicU64>>, impl EventHandler<(u64, u64)>) {
+    let completed = Arc::new(CachePadded::new(AtomicU64::new(0)));
+    let progress = Arc::clone(&completed);
+    let mut next = [1; WRITERS];
+    let mut sequence = 0;
+    let mut bursts = 0;
+    let mut remaining = size * WRITERS;
+    let receive = move |&(writer, value): &(u64, u64), seq: Sequence, _| {
+        let expected = &mut next[writer as usize];
+        assert_eq!((seq, value), (sequence, *expected));
+        *expected += 1;
+        sequence += 1;
+        remaining -= 1;
+        if remaining == 0 {
+            assert_eq!(next, [sequence as u64 / WRITERS as u64 + 1; WRITERS]);
+            bursts += WRITERS as u64;
+            progress.store(bursts, Relaxed);
+            remaining = size * WRITERS;
         }
     };
-    let producer = disrupt_rs::build_multi_producer(DATA_STRUCTURE_SIZE, factory, BusySpin)
-        .handle_events_with(processor)
-        .build();
-    let benchmark_id = BenchmarkId::new("disruptor", &param_description);
-    let burst_size = Arc::new(AtomicI64::new(0));
-    let mut burst_producers = (0..PRODUCERS)
-        .into_iter()
-        .map(|_| {
-            let burst_size = Arc::clone(&burst_size);
-            let mut producer = producer.clone();
-            BurstProducer::new(move || {
-                let burst_size = burst_size.load(Acquire);
-                producer.batch_publish(burst_size as usize, |iter| {
-                    for (i, e) in iter.enumerate() {
-                        e.data = black_box(i as i64);
-                    }
-                });
-            })
-        })
-        .collect::<Vec<BurstProducer>>();
-    drop(producer); // Original producer not used.
-
-    run_benchmark(
-        group,
-        benchmark_id,
-        burst_size,
-        sink,
-        params,
-        &burst_producers,
-    );
-
-    burst_producers.iter_mut().for_each(BurstProducer::stop);
+    (completed, receive)
 }
 
-criterion_group!(mpsc, mpsc_benchmark);
-criterion_main!(mpsc);
+fn multicast(c: &mut Criterion) {
+    let mut group = c.benchmark_group("multicast");
+    // Count each published event once, regardless of how many readers see it.
+    for size in [63, 64, 65] {
+        group.throughput(Throughput::Elements((size * PRODUCERS) as u64));
+        let reader = || ordered_reader::<PRODUCERS>(size);
+        let (ack, only) = reader();
+        let producer = build_multi_producer(CAPACITY, Default::default, BusySpin)
+            .handle_events_with(only)
+            .build();
+        run(
+            &mut group,
+            BenchmarkId::new("one_reader", size),
+            [&ack],
+            ordered_workers::<PRODUCERS>(producer, size, Publication::Batch),
+        );
+
+        let [(ack1, first), (ack2, second), (ack3, third), (ack4, fourth)] =
+            std::array::from_fn(|_| reader());
+        let producer = build_multi_producer(CAPACITY, Default::default, BusySpin)
+            .handle_events_with(first)
+            .handle_events_with(second)
+            .handle_events_with(third)
+            .handle_events_with(fourth)
+            .build();
+        run(
+            &mut group,
+            BenchmarkId::new("four_readers", size),
+            [&ack1, &ack2, &ack3, &ack4],
+            ordered_workers::<PRODUCERS>(producer, size, Publication::Batch),
+        );
+    }
+}
+
+criterion_group!(benches, mpsc, multicast);
+criterion_main!(benches);

@@ -1,60 +1,45 @@
-use disrupt_rs::wait_strategies::WaitStrategy;
-use disrupt_rs::{build_single_producer, BusySpin, Polling, Producer, Sequence};
-
-#[derive(Debug, Default)]
-struct Event {
-    value: u64,
-}
-
-fn wal_append(_seq: Sequence, _e: &Event) {
-    // write record bytes to a log buffer / file
-}
-
-fn wal_fsync() {
-    // ensure durability (fsync / fdatasync / commit)
-}
+use disrupt_rs::{
+    BlockingWaitStrategy, Polling, Producer, Sequence, build_single_producer,
+    wait_strategies::WaitStrategy,
+};
+use std::{slice, thread};
 
 fn main() {
-    // Stage 1: poller (user-managed).
-    let (mut poller, builder) =
-        build_single_producer(1024, Event::default, BusySpin).event_poller();
-
-    let (builder, [gated_gate]) = builder.new_gates::<1>();
-    let builder = builder.and_then_with_dependents(&[gated_gate.clone()]);
-
+    let strategy = BlockingWaitStrategy::default();
+    let mut waiter = strategy.new_waiter();
+    let (mut poller, builder) = build_single_producer(8, u64::default, strategy).event_poller();
+    let (builder, [confirmed]) = builder.new_gates::<1>();
     let mut producer = builder
-        .handle_events_with(|e: &Event, seq: Sequence, _eob: bool| {
-            println!("downstream sees seq={seq} value={}", e.value);
+        .and_then_with_dependents(slice::from_ref(&confirmed))
+        .handle_events_with(|amount: &u64, sequence: Sequence, _| {
+            println!("confirmed {sequence} amount {amount}");
         })
         .build();
 
-    // Publish some events.
-    for i in 0..10u64 {
-        producer.publish(|e| e.value = i);
-    }
-    drop(producer); // signal shutdown once drained
-
-    let mut waiter = BusySpin.new_waiter();
-
-    loop {
-        match poller.poll_wait(&mut waiter) {
-            Ok(mut events) => {
-                let mut last_seq: Option<Sequence> = None;
-
-                // This yields the actual ringbuffer sequence for each event.
-                for (seq, e) in &mut events {
-                    wal_append(seq, e);
-                    last_seq = Some(seq);
-                }
-
-                if let Some(last_seq) = last_seq {
-                    wal_fsync(); // durability boundary
-                    gated_gate.set(last_seq); // release downstream up to `last_seq` (auto-wakes)
-                }
-                // `events` dropped here -> poller cursor advances to the polled upper bound.
+    let mut ledger = Vec::new();
+    thread::scope(|scope| {
+        // The last producer joins the downstream handler, so keep polling on this thread.
+        scope.spawn(move || {
+            for amount in 1..=10 {
+                producer.publish(|slot| *slot = amount);
             }
-            Err(Polling::NoEvents) => continue,
-            Err(Polling::Shutdown) => break,
+        });
+
+        loop {
+            let mut events = match poller.poll_wait(&mut waiter) {
+                Ok(events) => events,
+                Err(Polling::NoEvents) => continue,
+                Err(Polling::Shutdown) => break,
+            };
+            for (sequence, &amount) in &mut events {
+                ledger.push((sequence, amount));
+            }
+            drop(events);
+
+            // The downstream handler needs both the cursor and this confirmation.
+            let &(last, _) = ledger.last().unwrap();
+            confirmed.set(last);
         }
-    }
+    });
+    println!("in-memory ledger = {ledger:?}");
 }

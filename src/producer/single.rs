@@ -1,227 +1,173 @@
-use super::*;
+use super::{
+    MissingFreeSlots, MutBatchIter, Producer, ProducerBarrier, ProducerState, RingBufferFull,
+};
 use crate::{
-    barrier::{Barrier, NONE},
-    consumer::Consumer,
-    cursor::Cursor,
-    producer::ProducerBarrier,
-    ringbuffer::RingBuffer,
-    wait_strategies::{WaitStrategy, WakeupNotifier},
     Sequence,
-};
-use crossbeam_utils::CachePadded;
-use std::{
-    hint,
-    sync::atomic::{fence, Ordering},
+    barrier::Barrier,
+    cursor::Cursor,
+    wait_strategies::{WaitStrategy, WakeupNotifier},
 };
 
-/// Producer for publishing to the Disruptor from a single thread.
-///
-/// See also [MultiProducer](crate::MultiProducer) for multi-threaded publication and
-/// [`Producer`] for how to use a Producer.
-pub struct SingleProducer<E, C, W>
-where
-    C: Barrier,
-    W: WaitStrategy,
-{
-    shutdown_at_sequence: Arc<CachePadded<AtomicI64>>,
-    ring_buffer: Arc<RingBuffer<E>>,
-    producer_barrier: Arc<SingleProducerBarrier>,
-    consumers: Vec<Consumer>,
-    consumer_barrier: C,
-    notifier: W::Notifier,
-    /// Next sequence to be published.
-    sequence: Sequence,
-    /// Highest sequence available for publication because the Consumers are "enough" behind
-    /// to not interfere.
-    sequence_clear_of_consumers: Sequence,
+/// A producer with exclusive ownership of the publication cursor.
+pub struct SingleProducer<E, C: Barrier, W: WaitStrategy> {
+    state: ProducerState<E, C, W, SingleProducerBarrier>,
+    // This writer owns the free range [next, limit). A reader can only
+    // extend it, so the cached range is valid until we exhaust it.
+    next: Sequence,
+    limit: Sequence,
+    // Refreshing the limit can check capacity without following the ring pointer.
+    capacity: usize,
+    unhinted_retries: u32,
 }
 
-impl<E, C, W> Producer<E> for SingleProducer<E, C, W>
-where
-    C: Barrier,
-    W: WaitStrategy,
-{
-    #[inline]
-    fn try_publish<F>(&mut self, update: F) -> Result<Sequence, RingBufferFull>
-    where
-        F: FnOnce(&mut E),
-    {
-        self.next_sequences(1).map_err(|_| RingBufferFull)?;
-        let sequence = self.apply_update(update);
-        Ok(sequence)
-    }
+impl_producer!(SingleProducer);
 
-    #[inline]
-    fn publish<F>(&mut self, update: F)
-    where
-        F: FnOnce(&mut E),
-    {
-        while self.next_sequences(1).is_err() {
-            hint::spin_loop();
-        }
-        self.apply_update(update);
-    }
-
-    #[inline]
-    fn try_batch_publish<F>(&mut self, n: usize, update: F) -> Result<Sequence, MissingFreeSlots>
-    where
-        F: for<'a> FnOnce(MutBatchIter<'a, E>),
-    {
-        self.next_sequences(n)?;
-        let sequence = self.apply_updates(n, update);
-        Ok(sequence)
-    }
-
-    #[inline]
-    fn batch_publish<F>(&mut self, n: usize, update: F)
-    where
-        F: for<'a> FnOnce(MutBatchIter<'a, E>),
-    {
-        debug_assert!(
-            n <= self.ring_buffer.capacity() as usize,
-            "batch_publish(n) requires n <= ring buffer capacity"
-        );
-        while self.next_sequences(n).is_err() {
-            hint::spin_loop();
-        }
-        self.apply_updates(n, update);
-    }
-}
-
-impl<E, C, W> SingleProducer<E, C, W>
-where
-    C: Barrier,
-    W: WaitStrategy,
-{
-    pub(crate) fn new(
-        shutdown_at_sequence: Arc<CachePadded<AtomicI64>>,
-        ring_buffer: Arc<RingBuffer<E>>,
-        producer_barrier: Arc<SingleProducerBarrier>,
-        consumers: Vec<Consumer>,
-        consumer_barrier: C,
-        notifier: W::Notifier,
-    ) -> Self {
-        let sequence_clear_of_consumers = ring_buffer.capacity() - 1;
+impl<E, C: Barrier, W: WaitStrategy> SingleProducer<E, C, W> {
+    pub(crate) fn new(state: ProducerState<E, C, W, SingleProducerBarrier>) -> Self {
+        let capacity = state.ring.capacity();
         Self {
-            shutdown_at_sequence,
-            ring_buffer,
-            producer_barrier,
-            consumers,
-            consumer_barrier,
-            notifier,
-            sequence: 0,
-            sequence_clear_of_consumers,
+            next: 0,
+            limit: capacity as Sequence,
+            capacity,
+            unhinted_retries: 32,
+            state,
         }
     }
 
-    #[inline]
-    fn next_sequences(&mut self, n: usize) -> Result<Sequence, MissingFreeSlots> {
-        let n = n as i64;
-        let n_next = self.sequence - 1 + n;
+    /// Set how many times to retry without a [spin hint](std::hint::spin_loop)
+    /// when a publication needs more space.
+    ///
+    /// Each wait for space in [`publish`](Producer::publish) or
+    /// [`batch_publish`](Producer::batch_publish) starts with 32 unhinted retries
+    /// by default. After those retries, every failed check issues a hint.
+    /// Use zero to hint on the first failed check. The producer keeps spinning
+    /// either way. The `try_` methods and consumer wait strategy are unaffected.
+    ///
+    /// ```
+    /// use disrupt_rs::{BusySpin, Producer, build_single_producer};
+    ///
+    /// let mut producer = build_single_producer(1, || 0, BusySpin)
+    ///     .handle_events_with(|value: &i64, sequence, _| assert_eq!(*value, sequence))
+    ///     .build()
+    ///     .with_unhinted_retries(0);
+    /// for value in 0..10 {
+    ///     producer.publish(|slot| *slot = value);
+    /// }
+    /// ```
+    #[must_use]
+    pub fn with_unhinted_retries(mut self, retries: u32) -> Self {
+        self.unhinted_retries = retries;
+        self
+    }
 
-        if self.sequence_clear_of_consumers < n_next {
-            // We have to check where the consumers are in case we're about to overwrite a slot
-            // which is still being read.
-            // (The slowest consumer is too far behind the producer to publish next n events).
-            let last_published = self.sequence - 1;
-            let rear_sequence_read = self.consumer_barrier.get_after(last_published);
-            let available_capacity = self
-                .ring_buffer
-                .available_capacity(last_published, rear_sequence_read);
-            if available_capacity < n {
-                return Err(MissingFreeSlots((n - available_capacity) as u64));
+    #[inline]
+    fn publish_with(
+        &mut self,
+        n: usize,
+        wait: bool,
+        update: impl FnOnce(MutBatchIter<'_, E>),
+    ) -> Result<Sequence, MissingFreeSlots> {
+        let next = self.next;
+        if n != 0 {
+            self.state.assert_running();
+            if n > (self.limit - next) as usize {
+                self.limit = self.reuse_limit(n, wait)?;
             }
-            fence(Ordering::Acquire);
-
-            // We can now continue until we get right behind the slowest consumer's current
-            // position without checking where it actually is.
-            self.sequence_clear_of_consumers = last_published + available_capacity;
         }
-
-        Ok(n_next)
+        let end = next + n as Sequence;
+        let upper = end - 1;
+        update(MutBatchIter::new(&self.state.ring, next, n));
+        // A failed update can retry. Once published, advance even if wake panics.
+        self.state.barrier.cursor.store(upper);
+        self.next = end;
+        self.state.consumers.notifier.wake();
+        Ok(upper)
     }
 
-    /// Precondition: `sequence` is available for publication.
     #[inline]
-    fn apply_update<F>(&mut self, update: F) -> Sequence
-    where
-        F: FnOnce(&mut E),
-    {
-        let sequence = self.sequence;
-        // SAFETY: Now, we have exclusive access to the event at `sequence` and a producer
-        // can now update the data.
-        let event_ptr = unsafe { self.ring_buffer.get(sequence).as_ptr() };
-        let event = unsafe { &mut *event_ptr };
-        update(event);
-        // Publish by publishing `sequence`.
-        self.producer_barrier.publish(sequence);
-        self.notifier.wake();
-        // Update sequence that will be published the next time.
-        self.sequence += 1;
-        sequence
-    }
-
-    /// Precondition: `sequence` and next `n - 1` sequences are available for publication.
-    #[inline]
-    fn apply_updates<F>(&mut self, n: usize, updates: F) -> Sequence
-    where
-        F: for<'a> FnOnce(MutBatchIter<'a, E>),
-    {
-        let n = n as i64;
-        let lower = self.sequence;
-        let upper = lower + n - 1;
-        // SAFETY: Now, we have exclusive access to the events between `lower` and `upper` and
-        // a producer can update the data.
-        let iter = MutBatchIter::new(lower, upper, &self.ring_buffer);
-        updates(iter);
-        // Publish batch by publishing `upper`.
-        self.producer_barrier.publish(upper);
-        self.notifier.wake();
-        // Update sequence that will be published the next time.
-        self.sequence += n;
-        upper
+    fn reuse_limit(&self, n: usize, wait: bool) -> Result<Sequence, MissingFreeSlots> {
+        let last = self.next - 1;
+        let capacity = self.capacity;
+        // Blocking calls already fit one lap. Oversized try-batches must
+        // report the exact shortfall without narrowing n to a sequence.
+        if wait || n <= capacity {
+            assert!(
+                n as Sequence <= Sequence::MAX - self.next,
+                "ring sequence exhausted"
+            );
+        }
+        // A reader often releases slots within one handoff. A spin hint can
+        // cost much of that time (e.g. ISB on AArch64). Keep it for longer waits.
+        let mut remaining = self.unhinted_retries;
+        loop {
+            // With one writer the slowest reader is at most one lap behind
+            // and cannot have passed our last publication.
+            let read = self.state.consumer_barrier.get_after(last);
+            let free = capacity - (last - read) as usize;
+            if n <= free {
+                return Ok((read + 1).saturating_add(capacity as Sequence));
+            }
+            if !wait {
+                return Err(MissingFreeSlots((n - free) as u64));
+            }
+            if remaining == 0 {
+                std::hint::spin_loop();
+            } else {
+                remaining -= 1;
+            }
+            self.state.assert_running();
+        }
     }
 }
 
-/// Stops the processor thread and drops the Disruptor, the processor thread and the [Producer].
-impl<E, C, W> Drop for SingleProducer<E, C, W>
-where
-    C: Barrier,
-    W: WaitStrategy,
-{
-    fn drop(&mut self) {
-        self.shutdown_at_sequence
-            .store(self.sequence, Ordering::Relaxed);
-        // Wake any blocking consumers so they can observe shutdown promptly.
-        self.notifier.wake();
-        self.consumers.iter_mut().for_each(|c| c.join());
-    }
-}
-
-/// Barrier for a single producer.
+/// Tracks the last event published by a single producer.
 pub struct SingleProducerBarrier {
-    cursor: Cursor,
-}
-
-impl SingleProducerBarrier {
-    pub(crate) fn new() -> Self {
-        Self {
-            cursor: Cursor::new(NONE),
-        }
-    }
+    pub(crate) cursor: Cursor,
 }
 
 impl Barrier for SingleProducerBarrier {
-    /// Gets the `Sequence` of the last published event.
     #[inline]
-    fn get_after(&self, _prev: Sequence) -> Sequence {
-        self.cursor.relaxed_value()
+    fn get_after(&self, _: Sequence) -> Sequence {
+        self.current()
     }
 }
 
 impl ProducerBarrier for SingleProducerBarrier {
     #[inline]
-    fn publish(&self, sequence: Sequence) {
-        self.cursor.store(sequence);
+    fn current(&self) -> Sequence {
+        self.cursor.load()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BusySpin, Polling, build_single_producer};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    #[test]
+    fn exhaustion_takes_precedence_over_backpressure_on_the_last_batch() {
+        let (mut reader, builder) = build_single_producer(2, || 0, BusySpin).event_poller();
+        let mut producer = builder.build();
+        // Start with an empty ring two events before the shutdown marker.
+        let next = Sequence::MAX - 2;
+        producer.next = next;
+        producer.limit = next;
+        producer.state.barrier.cursor.store(next - 1);
+        reader.cursor.store(next - 1);
+
+        producer.batch_publish(2, |slots| {
+            for (slot, value) in slots.zip([10, 20]) {
+                *slot = value;
+            }
+        });
+        let mut batch = reader.poll().unwrap();
+        let exhausted = catch_unwind(AssertUnwindSafe(|| producer.try_publish(|e| *e = 30)));
+        assert!(exhausted.is_err());
+        assert_eq!(producer.try_batch_publish(0, |_| {}), Ok(Sequence::MAX - 1));
+        drop(producer);
+        assert!(batch.iter().eq([(next, &10), (next + 1, &20)]));
+        drop(batch);
+        assert_eq!(reader.poll().err(), Some(Polling::Shutdown));
     }
 }

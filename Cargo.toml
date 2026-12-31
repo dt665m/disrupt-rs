@@ -1,23 +1,24 @@
 [package]
 name = "disrupt-rs"
-version = "1.1.0"
+version = "2.0.0"
 authors = ["Denis Tsai <denistsai@aetheras.io>"]
 description = "Concurrent Ringbuffer inspired by the LMAX Disruptor."
 repository = "https://github.com/dt665m/disrupt-rs"
 edition = "2024"
+rust-version = "1.95"
 categories = ["data-structures", "concurrency"]
 keywords = ["disruptor", "ringbuffer", "message", "mpmc", "spmc"]
 license = "MIT"
 
 [dependencies]
-crossbeam-utils = "0.8"
-core_affinity = "0.8.1"
+crossbeam-utils = "0.8.23"
+core_affinity = "0.8.3"
 thiserror = "2.0"
-parking_lot = "0.12.5"
+parking_lot = "0.13.0"
 
 [dev-dependencies]
-criterion = "0.8"
-crossbeam = "0.8"
+criterion = "0.8.2"
+crossbeam-channel = "0.5.17"
 
 [[bench]]
 name = "spsc"

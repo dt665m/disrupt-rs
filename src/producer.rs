@@ -1,56 +1,37 @@
-//! Module with different producer handles for publishing into the Disruptor.
+use crate::{
+    Sequence,
+    barrier::Barrier,
+    consumer::Consumers,
+    ringbuffer::{RingBuffer, Slots},
+    wait_strategies::WaitStrategy,
+};
+use std::sync::{Arc, atomic::Ordering};
 use thiserror::Error;
 
-pub mod multi;
-pub mod single;
-
-use crate::{barrier::Barrier, ringbuffer::RingBuffer, Sequence};
-use std::sync::{atomic::AtomicI64, Arc};
-
-/// Barrier for producers.
-#[doc(hidden)]
-pub trait ProducerBarrier: Barrier {
-    /// Publishes the sequence number that is now available for being read by consumers.
-    /// (The sequence number is stored with [`std::sync::atomic::Ordering::Release`] semantics.)
-    fn publish(&self, sequence: Sequence);
-}
-
-/// Error indicating that the ring buffer is full.
-///
-/// Client code can then take appropriate action, e.g. discard data or even panic as this indicates
-/// that the consumers cannot keep up - i.e. latency.
+/// Publication failed because all slots are still in use.
 #[derive(Debug, Error, PartialEq)]
 #[error("Ring Buffer is full.")]
 pub struct RingBufferFull;
 
-/// The Ring Buffer was missing a number of free slots for doing the batch publication.
+/// The number of additional slots needed for a batch publication.
 #[derive(Debug, Error, PartialEq)]
 #[error("Missing free slots in Ring Buffer: {0}")]
 pub struct MissingFreeSlots(pub u64);
 
-/// Iterator for events that can be batch updated.
+/// Exclusive access to the slots of one batch, in sequence order.
 pub struct MutBatchIter<'a, E> {
-    ring_buffer: &'a RingBuffer<E>,
-    current: Sequence, // Inclusive.
-    last: Sequence,    // Inclusive.
+    slots: Slots<'a, E>,
+    current: Sequence,
+    end: Sequence,
 }
 
 impl<'a, E> MutBatchIter<'a, E> {
-    #[inline]
-    fn new(start: Sequence, end: Sequence, ring_buffer: &'a RingBuffer<E>) -> Self {
+    // The caller holds an exclusive reservation for the next n slots.
+    fn new(ring: &'a RingBuffer<E>, first: Sequence, n: usize) -> Self {
         Self {
-            ring_buffer,
-            current: start,
-            last: end,
-        }
-    }
-
-    #[inline]
-    fn remaining(&self) -> usize {
-        if self.current > self.last {
-            0
-        } else {
-            (self.last - self.current + 1) as usize
+            slots: ring.slots(),
+            current: first,
+            end: first + n as Sequence,
         }
     }
 }
@@ -60,184 +41,202 @@ impl<'a, E> Iterator for MutBatchIter<'a, E> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        if self.current > self.last {
-            None
-        } else {
-            let event_ptr = unsafe { self.ring_buffer.get(self.current).as_ptr() };
-            // SAFETY: The producer has reserved this slot and the iterator yields each slot once.
-            let event = unsafe { &mut *event_ptr };
-            self.current += 1;
-            Some(event)
+        if self.current == self.end {
+            return None;
         }
+        let sequence = self.current;
+        self.current += 1;
+        // SAFETY: The reservation spans at most one ring. Each slot is
+        // exclusively owned for the callback's lifetime and yielded once.
+        Some(unsafe { &mut *self.slots.get(sequence) })
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let remaining = self.remaining();
+        let remaining = (self.end - self.current) as usize;
         (remaining, Some(remaining))
     }
 }
 
-impl<E> ExactSizeIterator for MutBatchIter<'_, E> {
-    #[inline]
-    fn len(&self) -> usize {
-        self.remaining()
-    }
-}
-
+impl<E> ExactSizeIterator for MutBatchIter<'_, E> {}
 impl<E> std::iter::FusedIterator for MutBatchIter<'_, E> {}
 
-/// Producer used for publishing into the Disruptor.
+/// Publishes events by updating preallocated slots in place.
 ///
-/// A `Producer` has two pairs of methods for publication:
-/// 1. **Single publication:** [try_publish](Self::try_publish) and [publish](Self::publish),
-/// 2. **Batch publication:** [try_batch_publish](Self::try_batch_publish) and [batch_publish](Self::batch_publish).
+/// The `try_` methods return immediately on backpressure without running the
+/// callback. The other methods spin until the slowest consumer frees enough
+/// slots. A batch publishes **all** reserved slots, even if the callback stops
+/// iterating early. A zero-sized batch calls the callback with an empty iterator
+/// and does not claim anything. With multiple producers, its return value is
+/// the last reservation within the current reuse limit. It can include an
+/// update in progress and excludes tickets waiting beyond that limit.
 ///
-/// It is recommended to use the `try_` variants and handle the error as appropriate in the application.
+/// A ring supports at most `i64::MAX` events. Publishing past that limit panics.
+/// A panicking update leaves its reservation unpublished. A single producer
+/// can retry, but must overwrite any partial changes left in the slots. With
+/// multiple producers, consumers can drain only up to the first failed claim.
+/// A managed consumer failure or [`EventPoller::abort`](crate::EventPoller::abort)
+/// aborts the ring. Discard the handles after an abort. Nonempty publishes
+/// panic once they observe it, including calls already waiting for space.
 ///
-/// There are two different error types: [try_publish](Self::try_publish) can return a [`RingBufferFull`] error and
-/// [try_batch_publish](Self::try_batch_publish) can return a [`MissingFreeSlots`] error with the number of missing
-/// slots for publication of a batch.
+/// ```
+/// use disrupt_rs::{build_single_producer, BusySpin, MissingFreeSlots, Producer};
 ///
-/// Note, that a [`RingBufferFull`] error indicates that the consumer logic cannot keep up with the
-/// data ingestion rate and that latency is increasing. Therefore, the safe route is to panic the
-/// application instead of sending latent data out. (Of course appropriate action should be taken to
-/// make e.g. prices indicative in a price engine or cancel all open orders in a trading
-/// application before panicking.)
-/// This could also be the case for a [`MissingFreeSlots`] error but not necessarily. That depends on
-/// the application.
-///
-/// Note also, that there is a (very high) limit to how many events can be published into the Disruptor: 2^63 - 1.
-/// It is the client code's responsibility to ensure this limit it never breached as it will result in undefined
-/// behaviour. (There is no guard in the library against breaching the limit due to performance considerations.)
-/// The limit can be avoided by e.g. dropping the Disruptor and creating a new if you have a use case where you can
-/// actually reach the limit in practice.
+/// let (mut poller, builder) = build_single_producer(4, || 0, BusySpin).event_poller();
+/// let mut producer = builder.build();
+/// assert_eq!(producer.try_publish(|e| *e = 10), Ok(0));
+/// assert_eq!(producer.try_batch_publish(4, |_| {}), Err(MissingFreeSlots(1)));
+/// producer.batch_publish(2, |slots| {
+///     for (slot, value) in slots.zip([20, 30]) {
+///         *slot = value;
+///     }
+/// });
+/// let mut batch = poller.poll().unwrap();
+/// assert!(batch.iter().map(|(_, e)| *e).eq([10, 20, 30]));
+/// ```
 pub trait Producer<E> {
-    /// Publish an Event into the Disruptor.
-    /// Returns a `Result` with the published sequence number or a [RingBufferFull] in case the
-    /// ring buffer is full.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    ///# use disrupt_rs::*;
-    ///#
-    /// // The example data entity on the ring buffer.
-    /// struct Event {
-    ///     price: f64
-    /// }
-    ///# fn main() -> Result<(), RingBufferFull> {
-    /// let factory = || { Event { price: 0.0 }};
-    ///# let processor = |e: &Event, _, _| {};
-    ///# let mut producer = build_single_producer(8, factory, BusySpin)
-    ///#     .handle_events_with(processor)
-    ///#     .build();
-    /// producer.try_publish(|e| { e.price = 42.0; })?;
-    ///# Ok(())
-    ///# }
-    /// ```
-    ///
-    /// See also [`Self::publish`] and [`Self::try_batch_publish`].
+    /// Publish one event and return its sequence, or [`RingBufferFull`].
     fn try_publish<F>(&mut self, update: F) -> Result<Sequence, RingBufferFull>
     where
         F: FnOnce(&mut E);
 
-    /// Publish a batch of Events into the Disruptor.
-    /// Returns a `Result` with the upper published sequence number or a [MissingFreeSlots] in case the
-    /// ring buffer did not have enough available slots for the batch.
-    ///
-    /// Note, publishing a batch of zero elements is a no-op (only wasting cycles).
-    ///
-    /// If `n` is larger than the ring buffer size, the batch can never fit and this method will
-    /// always return `Err(MissingFreeSlots(_))`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    ///# use disrupt_rs::*;
-    ///#
-    /// // The example data entity on the ring buffer.
-    /// struct Event {
-    ///     price: f64
-    /// }
-    ///# fn main() -> Result<(), MissingFreeSlots> {
-    /// let factory = || { Event { price: 0.0 }};
-    ///# let processor = |e: &Event, _, _| {};
-    ///# let mut producer = build_single_producer(8, factory, BusySpin)
-    ///#     .handle_events_with(processor)
-    ///#     .build();
-    /// producer.try_batch_publish(3, |iter| {
-    ///     for e in iter { // `iter` is guaranteed to yield 3 events.
-    ///         e.price = 42.0;
-    ///     }
-    /// })?;
-    ///# Ok(())
-    ///# }
-    /// ```
-    ///
-    /// See also [`Self::batch_publish`] and [`Self::try_publish`].
+    /// Publish `n` events and return the last claimed sequence, or report
+    /// [`MissingFreeSlots`] from the observed cursors. Concurrent claims and
+    /// reads can change the shortfall. A batch larger than the ring always fails.
+    /// A zero-length batch returns the current sequence as described above.
     fn try_batch_publish<F>(&mut self, n: usize, update: F) -> Result<Sequence, MissingFreeSlots>
     where
         F: for<'a> FnOnce(MutBatchIter<'a, E>);
 
-    /// Publish an Event into the Disruptor.
-    ///
-    /// Spins until there is an available slot in case the ring buffer is full.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    ///# use disrupt_rs::*;
-    ///#
-    /// // The example data entity on the ring buffer.
-    /// struct Event {
-    ///     price: f64
-    /// }
-    /// let factory = || { Event { price: 0.0 }};
-    ///# let processor = |e: &Event, _, _| {};
-    ///# let mut producer = build_single_producer(8, factory, BusySpin)
-    ///#     .handle_events_with(processor)
-    ///#     .build();
-    /// producer.publish(|e| { e.price = 42.0; });
-    /// ```
-    ///
-    /// See also [`Self::try_publish`] and [`Self::batch_publish`].
+    /// Wait for a free slot and publish one event.
     fn publish<F>(&mut self, update: F)
     where
         F: FnOnce(&mut E);
 
-    /// Publish a batch of Events into the Disruptor.
+    /// Wait for `n` free slots and publish them as a batch.
+    /// Mutable references to slots cannot outlive the update callback.
     ///
-    /// Spins until there are enough available slots in the ring buffer.
-    ///
-    /// Note, publishing a batch of zero elements is a no-op (only wasting cycles).
-    ///
-    /// # Warning
-    /// If `n` is larger than the ring buffer size, the batch can never fit and this method will
-    /// spin forever (livelock).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    ///# use disrupt_rs::*;
-    ///#
-    /// // The example data entity on the ring buffer.
-    /// struct Event {
-    ///     price: f64
+    /// ```compile_fail
+    /// fn retain(producer: &mut impl disrupt_rs::Producer<u64>) {
+    ///     let mut saved = None;
+    ///     producer.batch_publish(1, |mut slots| saved = slots.next());
+    ///     *saved.unwrap() = 9;
     /// }
-    /// let factory = || { Event { price: 0.0 }};
-    ///# let processor = |e: &Event, _, _| {};
-    ///# let mut producer = build_single_producer(8, factory, BusySpin)
-    ///#     .handle_events_with(processor)
-    ///#     .build();
-    /// producer.batch_publish(3, |iter| {
-    ///     for e in iter { // `iter` is guaranteed to yield 3 events.
-    ///         e.price = 42.0;
-    ///     }
-    /// })
     /// ```
     ///
-    /// See also [`Self::try_batch_publish`] and [`Self::publish`].
+    /// # Panics
+    /// Panics if `n` exceeds the ring capacity and can never fit.
     fn batch_publish<F>(&mut self, n: usize, update: F)
     where
         F: for<'a> FnOnce(MutBatchIter<'a, E>);
 }
+
+pub(crate) trait ProducerBarrier: Barrier {
+    fn current(&self) -> Sequence;
+}
+
+/// Owned directly by the single producer and shared via Arc by multiple
+/// producers. Drop runs exactly once, after the last handle has finished.
+pub(crate) struct ProducerState<E, C, W: WaitStrategy, P: ProducerBarrier> {
+    pub(crate) ring: Arc<RingBuffer<E>>,
+    pub(crate) barrier: Arc<P>,
+    pub(crate) consumers: Consumers<W::Notifier>,
+    pub(crate) consumer_barrier: C,
+}
+
+impl<E, C, W: WaitStrategy, P: ProducerBarrier> Drop for ProducerState<E, C, W, P> {
+    fn drop(&mut self) {
+        self.consumers.finish(self.barrier.current() + 1);
+    }
+}
+
+impl<E, C: Barrier, W: WaitStrategy, P: ProducerBarrier> ProducerState<E, C, W, P> {
+    #[inline]
+    fn assert_running(&self) {
+        assert!(
+            self.consumers.shutdown.load(Ordering::Relaxed) == crate::barrier::NONE,
+            "disruptor aborted"
+        );
+    }
+
+    /// Reuse the cached wrap limit until the next claim would cross it.
+    #[inline]
+    fn check_capacity(
+        &self,
+        current: Sequence,
+        n: usize,
+        clear: &mut Sequence,
+    ) -> Result<Sequence, MissingFreeSlots> {
+        if n == 0 {
+            return Ok(current);
+        }
+        self.assert_running();
+        // Another publisher can move current past this handle's cached limit.
+        // Compare before narrowing n, which can be larger than i64::MAX.
+        if n as u64 > (*clear - current).max(0) as u64 {
+            let read = self.consumer_barrier.get_after(current);
+            let capacity = self.ring.capacity() as Sequence;
+            // A competing producer may have advanced since we read current.
+            let free = (capacity - (current - read).clamp(0, capacity)) as usize;
+            if n > free {
+                return Err(MissingFreeSlots((n - free) as u64));
+            }
+            // The shutdown marker is one past the final publication.
+            assert!(
+                n as Sequence <= Sequence::MAX - 1 - current,
+                "ring sequence exhausted"
+            );
+            *clear = read.saturating_add(capacity).min(Sequence::MAX - 1);
+        }
+        Ok(current + n as Sequence)
+    }
+}
+
+// Both handles expose the same callback API. Their claim and commit protocols
+// differ, so keep those local to each producer and share only the public adapter.
+macro_rules! impl_producer {
+    ($handle:ident) => {
+        impl<E, C: Barrier, W: WaitStrategy> Producer<E> for $handle<E, C, W> {
+            #[inline]
+            fn try_publish<F: FnOnce(&mut E)>(
+                &mut self,
+                update: F,
+            ) -> Result<Sequence, RingBufferFull> {
+                self.publish_with(1, false, |mut slots| update(slots.next().unwrap()))
+                    .map_err(|_| RingBufferFull)
+            }
+
+            #[inline]
+            fn publish<F: FnOnce(&mut E)>(&mut self, update: F) {
+                self.publish_with(1, true, |mut slots| update(slots.next().unwrap()))
+                    .unwrap();
+            }
+
+            #[inline]
+            fn try_batch_publish<F>(
+                &mut self,
+                n: usize,
+                update: F,
+            ) -> Result<Sequence, MissingFreeSlots>
+            where
+                F: for<'a> FnOnce(MutBatchIter<'a, E>),
+            {
+                self.publish_with(n, false, update)
+            }
+
+            #[inline]
+            fn batch_publish<F>(&mut self, n: usize, update: F)
+            where
+                F: for<'a> FnOnce(MutBatchIter<'a, E>),
+            {
+                assert!(
+                    n <= self.state.ring.capacity(),
+                    "batch_publish(n) requires n <= ring buffer capacity"
+                );
+                self.publish_with(n, true, update).unwrap();
+            }
+        }
+    };
+}
+
+pub mod multi;
+pub mod single;

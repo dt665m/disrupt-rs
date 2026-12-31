@@ -1,35 +1,19 @@
-use disrupt_rs::*;
-use std::{cell::RefCell, rc::Rc};
-
-struct Event {
-    price: f64,
-}
-
-#[derive(Default)]
-struct State {
-    data: Rc<RefCell<i32>>,
-}
+use disrupt_rs::{BusySpin, Producer, Sequence, build_single_producer};
+use std::{cell::Cell, rc::Rc};
 
 fn main() {
-    let factory = || Event { price: 0.0 };
-    let initial_state = State::default;
-
-    // Closure for processing events *with* state.
-    let processor = |s: &mut State, e: &Event, sequence: Sequence, end_of_batch: bool| {
-        let _ = (e.price, sequence, end_of_batch);
-
-        // Mutate your custom state:
-        *s.data.borrow_mut() += 1;
-    };
-
-    let size = 64;
-    let mut producer = disrupt_rs::build_single_producer(size, factory, BusySpin)
-        .handle_events_and_state_with(processor, initial_state)
+    let mut producer = build_single_producer(8, u64::default, BusySpin)
+        .handle_events_and_state_with(
+            |total: &mut Rc<Cell<u64>>, amount: &u64, sequence: Sequence, _| {
+                total.set(total.get() + amount);
+                println!("balance after {sequence} = {}", total.get());
+            },
+            // Rc stays on the consumer thread that creates it.
+            Rc::default,
+        )
         .build();
 
-    for i in 0..10 {
-        producer.publish(|e| {
-            e.price = i as f64;
-        });
+    for amount in 1..=10 {
+        producer.publish(|slot| *slot = amount);
     }
 }
